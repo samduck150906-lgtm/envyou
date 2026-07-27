@@ -32,6 +32,24 @@ const eq = (name, a, b) => ok(name, a === b, `${JSON.stringify(a)} !== ${JSON.st
   eq("export strips sq", r.entries[1].value, "sk-abc");
   ok("API_KEY sensitive", r.entries[1].isSensitive);
 }
+// ---- parse: quoted value with trailing inline comment -------------------
+{
+  const r = D.parseEnvText('API_KEY="sk-abc" # prod key\nOTHER=\'v\' # note');
+  eq("quoted+comment strips comment", r.entries[0].value, "sk-abc");
+  eq("quoted+comment key", r.entries[0].key, "API_KEY");
+  eq("single-quoted+comment strips comment", r.entries[1].value, "v");
+}
+// ---- parse: escaped quotes inside double-quoted value -------------------
+{
+  const r = D.parseEnvText('A="pa\\"ss"\nB="a\\\\b"');
+  eq("unescapes embedded quote", r.entries[0].value, 'pa"ss');
+  eq("unescapes backslash", r.entries[1].value, "a\\b");
+}
+// ---- parse: quoted value keeps inner semicolons -------------------------
+{
+  const r = D.parseEnvText('CONN="Server=x;Database=y;"');
+  eq("quoted keeps inner ;", r.entries[0].value, "Server=x;Database=y;");
+}
 // ---- parse: JSON ---------------------------------------------------------
 {
   const r = D.parseEnvText('{ "DATABASE_URL": "postgres://x", "PORT": "8080" }');
@@ -72,10 +90,21 @@ const eq = (name, a, b) => ok(name, a === b, `${JSON.stringify(a)} !== ${JSON.st
   const vars = [{ key: "A", value: "1" }, { key: "B", value: "2" }];
   eq("dotenv export", D.formatExport(vars, "dotenv", {}), "A=1\nB=2\n");
 }
-// ---- export: shell -------------------------------------------------------
+// ---- export: shell (single-quoted, injection-safe) ----------------------
 {
   const vars = [{ key: "A", value: 'x"y' }];
-  eq("shell export escapes", D.formatExport(vars, "shell", {}), 'export A="x\\"y"\n');
+  eq("shell export single-quotes", D.formatExport(vars, "shell", {}), "export A='x\"y'\n");
+  // A value with shell metacharacters must be inert when the file is sourced:
+  // no $, backtick, or $(...) expansion leaks out of the single quotes.
+  const danger = [{ key: "P", value: "$(rm -rf ~)`id`$USER" }];
+  eq(
+    "shell export neutralizes metachars",
+    D.formatExport(danger, "shell", {}),
+    "export P='$(rm -rf ~)`id`$USER'\n"
+  );
+  // A literal single quote is emitted as the '\'' idiom.
+  const qt = [{ key: "Q", value: "a'b" }];
+  eq("shell export escapes single quote", D.formatExport(qt, "shell", {}), "export Q='a'\\''b'\n");
 }
 // ---- export: json --------------------------------------------------------
 {
@@ -87,6 +116,22 @@ const eq = (name, a, b) => ok(name, a === b, `${JSON.stringify(a)} !== ${JSON.st
   const vars = [{ key: "DATABASE_URL", value: "postgres://x" }];
   ok("docker export", D.formatExport(vars, "docker", {}).startsWith("environment:\n  DATABASE_URL:"));
   eq("gha references secret", D.formatExport(vars, "gha", {}), "env:\n  DATABASE_URL: ${{ secrets.DATABASE_URL }}\n");
+}
+// ---- export: docker quotes YAML-ambiguous values ------------------------
+{
+  // yes/true/null and number-like values must be quoted so a Compose/YAML
+  // reader keeps them as strings (Compose also rejects non-string env values).
+  const vars = [
+    { key: "FEATURE", value: "yes" },
+    { key: "NOTHING", value: "null" },
+    { key: "VERSION", value: "3.10" },
+    { key: "FLAG", value: "true" },
+  ];
+  const out = D.formatExport(vars, "docker", {});
+  ok("docker quotes yes", /FEATURE: "yes"/.test(out));
+  ok("docker quotes null", /NOTHING: "null"/.test(out));
+  ok("docker quotes version", /VERSION: "3\.10"/.test(out));
+  ok("docker quotes true", /FLAG: "true"/.test(out));
 }
 // ---- export: keysOnly / mask / selected ---------------------------------
 {
@@ -117,6 +162,13 @@ const eq = (name, a, b) => ok(name, a === b, `${JSON.stringify(a)} !== ${JSON.st
   ok("password symbols honored", /[!@#$%^&*()\-_=+\[\]{}]/.test(D.generateSecret("password", { length: 64, symbols: true })));
   ok("two secrets differ", D.generateSecret("hex") !== D.generateSecret("hex"));
   ok("jwt non-empty", D.generateSecret("jwt").length > 0);
+  // Password length is honored even with symbols (rejection sampling loops
+  // until `len` accepted characters are produced).
+  eq("password length with symbols", D.generateSecret("password", { length: 40, symbols: true }).length, 40);
+  ok(
+    "password chars are all from the charset",
+    /^[a-zA-Z0-9]+$/.test(D.generateSecret("password", { length: 200 }))
+  );
 }
 
 // ---- diff ----------------------------------------------------------------

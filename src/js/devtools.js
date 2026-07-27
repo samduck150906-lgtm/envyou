@@ -42,6 +42,36 @@
     return v;
   }
 
+  // Extract the contents of a value that begins with a quote (`val[0]` is a
+  // quote char). Returns { value, closed }. For double-quotes, `\"` and `\\` are
+  // unescaped; single- and back-quoted values are taken literally (dotenv
+  // convention). The caller discards anything after the closing quote — e.g. an
+  // inline `# comment` — which the old `stripQuotes`-only path wrongly kept.
+  function parseQuotedValue(val) {
+    const q = val[0];
+    let out = "";
+    let i = 1;
+    let closed = false;
+    while (i < val.length) {
+      const ch = val[i];
+      if (q === '"' && ch === "\\" && i + 1 < val.length) {
+        const next = val[i + 1];
+        if (next === '"' || next === "\\") {
+          out += next;
+          i += 2;
+          continue;
+        }
+      }
+      if (ch === q) {
+        closed = true;
+        break;
+      }
+      out += ch;
+      i += 1;
+    }
+    return { value: out, closed };
+  }
+
   // Parse many "paste it and go" formats into a normalized entry list.
   // Returns { entries: [{key, value, isEmpty, isPublic, isSensitive,
   // suggestedMask, duplicate}], ignored: [line...] }. Later duplicates win
@@ -118,10 +148,14 @@
           push(rhsRef[1], "");
           return;
         }
-        const wasQuoted = /^["'`]/.test(val);
-        val = stripQuotes(val);
-        if (!wasQuoted) {
-          // strip an inline comment that follows whitespace
+        if (/^["'`]/.test(val)) {
+          // Take what's inside the quotes and drop any trailing inline comment
+          // after the closing quote. Fall back to the lenient strip if the
+          // quote is never closed, so a value isn't lost entirely.
+          const parsed = parseQuotedValue(val);
+          val = parsed.closed ? parsed.value : stripQuotes(val);
+        } else {
+          // unquoted: strip an inline comment that follows whitespace
           const c = val.search(/\s#/);
           if (c >= 0) val = val.slice(0, c).trim();
         }
@@ -147,6 +181,13 @@
   function yamlQuote(v) {
     if (v === "") return '""';
     if (/[:#{}\[\],&*?|<>=!%@`"'\\\s]/.test(v)) return JSON.stringify(v);
+    // Also quote values a YAML parser would otherwise re-type away from a
+    // string: booleans (yes/no/on/off/true/false), null (~), and number-like
+    // tokens (e.g. "3.10" → float 3.1, losing the trailing zero). Quoting a
+    // string is always safe, so err toward quoting.
+    if (/^(true|false|yes|no|on|off|null|~)$/i.test(v) || /^[-+]?[0-9.][0-9._eExXa-fA-F+-]*$/.test(v)) {
+      return JSON.stringify(v);
+    }
     return v;
   }
 
@@ -184,7 +225,11 @@
           list
             .map((v) => {
               const val = valueOf(v);
-              return `export ${v.key}="${val.replace(/"/g, '\\"')}"`;
+              // Single-quote the value so `$`, backticks, `$(…)` and `\` are all
+              // literal — a double-quoted string would let an imported value like
+              // `$(rm -rf ~)` execute on `source env.sh`. A literal single quote
+              // is emitted as `'\''` (close, escaped quote, reopen).
+              return `export ${v.key}='${val.replace(/'/g, "'\\''")}'`;
             })
             .join("\n") + (list.length ? "\n" : "")
         );
@@ -289,9 +334,20 @@
         const symbols = "!@#$%^&*()-_=+[]{}";
         let charset = lower + upper + digits;
         if (o.symbols) charset += symbols;
-        const bytes = randomBytes(len);
+        const n = charset.length;
+        // Rejection sampling to avoid modulo bias: only accept bytes below the
+        // largest multiple of `n` that fits in a byte, so every character is
+        // equally likely (a plain `byte % n` over-weights the first 256 % n
+        // characters).
+        const limit = 256 - (256 % n);
         let out = "";
-        for (let i = 0; i < len; i++) out += charset[bytes[i] % charset.length];
+        // Draw in batches to amortize CSPRNG calls; reject out-of-range bytes.
+        while (out.length < len) {
+          const bytes = randomBytes(Math.max(16, len));
+          for (let i = 0; i < bytes.length && out.length < len; i++) {
+            if (bytes[i] < limit) out += charset[bytes[i] % n];
+          }
+        }
         return out;
       }
       default:
