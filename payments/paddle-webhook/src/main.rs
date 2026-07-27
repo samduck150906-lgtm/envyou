@@ -279,16 +279,30 @@ fn main() {
 }
 
 fn run_server() {
-    let cfg = load_config();
-    let agent = http_agent();
+    use std::sync::Arc;
+
+    let cfg = Arc::new(load_config());
     let port = env_or("PORT", "8080");
     let addr = format!("0.0.0.0:{port}");
-    let server = tiny_http::Server::http(addr.as_str()).unwrap_or_else(|e| {
+    let server = Arc::new(tiny_http::Server::http(addr.as_str()).unwrap_or_else(|e| {
         eprintln!("FATAL: could not bind {addr}: {e}");
         std::process::exit(1);
-    });
+    }));
+
+    // Handle requests on a small worker pool. The loop used to be single-threaded
+    // with no socket read timeout, so one client that sent headers and then
+    // stalled the body wedged *every* subsequent delivery — including /health.
+    // With N workers, a stalled connection ties up only one thread; issuance and
+    // health stay responsive. tiny_http's Server is Send + Sync and supports
+    // concurrent recv().
+    let workers: usize = env_or("WORKER_THREADS", "4")
+        .parse()
+        .ok()
+        .filter(|&n| n >= 1)
+        .unwrap_or(4);
+
     eprintln!(
-        "paddle-webhook listening on {addr} (PRICE_LIFETIME={lifetime} PRICE_ANNUAL={annual})",
+        "paddle-webhook listening on {addr} ({workers} workers, PRICE_LIFETIME={lifetime} PRICE_ANNUAL={annual})",
         lifetime = cfg.price_lifetime,
         annual = if cfg.price_annual.is_empty() {
             "(unset)"
@@ -297,11 +311,28 @@ fn run_server() {
         },
     );
 
-    for mut request in server.incoming_requests() {
-        let (status, body) = route(&mut request, &cfg, &agent);
-        let response =
-            tiny_http::Response::from_string(body).with_status_code(tiny_http::StatusCode(status));
-        let _ = request.respond(response);
+    let mut handles = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        let server = Arc::clone(&server);
+        let cfg = Arc::clone(&cfg);
+        // Each worker keeps its own HTTP agent (independent connection pool).
+        let agent = http_agent();
+        handles.push(std::thread::spawn(move || loop {
+            let mut request = match server.recv() {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("recv error: {e}");
+                    continue;
+                }
+            };
+            let (status, body) = route(&mut request, &cfg, &agent);
+            let response = tiny_http::Response::from_string(body)
+                .with_status_code(tiny_http::StatusCode(status));
+            let _ = request.respond(response);
+        }));
+    }
+    for h in handles {
+        let _ = h.join();
     }
 }
 
