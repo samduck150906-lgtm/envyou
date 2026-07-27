@@ -1,0 +1,24 @@
+# The Paddle webhook's Docker build context is the REPO ROOT (see
+# payments/paddle-webhook/Dockerfile, which path-depends on crates/envyou-core).
+# Docker only honors the .dockerignore at the context root, so this file — not
+# payments/paddle-webhook/.dockerignore — is what actually keeps VCS metadata,
+# build artifacts, local vault state, and (critically) any signing key out of
+# the build context and image layers.
+.git
+.github
+target
+**/target
+node_modules
+**/node_modules
+
+# Never ship key material or local vault state into a build layer.
+*.key
+*-signing.key
+*.signing.key
+enc_state.json
+**/*.tmp
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp
