@@ -22,6 +22,9 @@ sha2 = "0.10"
 directories = "5"
 ed25519-dalek = "2"
 argon2 = "0.5"
+# Cross-process advisory file locking (see `Store::lock`) so the GUI and a
+# separate `--mcp` process can't interleave their read-modify-write of the vault.
+fs2 = "0.4"
 
 [features]
 # Enables license *minting* (signing). OFF by default so the shipped app can

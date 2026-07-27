@@ -51,6 +51,10 @@ where
 {
     let guard = state.store.lock().map_err(|_| "state lock poisoned")?;
     let store = guard.as_ref().ok_or_else(vault_locked_err)?;
+    // Cross-process advisory lock held for the whole read-modify-write, so a
+    // concurrent `--mcp` process can't interleave its own load-modify-save and
+    // silently drop this change (the in-process mutex above only guards the GUI).
+    let _file_lock = store.lock().map_err(|e| e.to_string())?;
     let mut s = with_verified_pro(store.load().map_err(|e| e.to_string())?);
     f(&mut s)?;
     store.save(&s).map_err(|e| e.to_string())?;

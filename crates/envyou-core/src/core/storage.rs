@@ -39,6 +39,14 @@ pub struct Store {
     key: KeySource,
 }
 
+/// An acquired cross-process advisory lock on a [`Store`]'s file. Hold it for
+/// the whole load-modify-save cycle; the OS releases the lock when this guard is
+/// dropped (the underlying lock file is closed).
+#[must_use = "the lock is released as soon as the guard is dropped"]
+pub struct StoreLock {
+    _file: fs::File,
+}
+
 impl Store {
     /// Construct a device-bound store from an explicit key (used in tests and
     /// by [`Store::open_default`]).
@@ -96,6 +104,31 @@ impl Store {
         &self.path
     }
 
+    /// Acquire an exclusive, cross-process advisory lock tied to this store's
+    /// file, returning a guard that releases it on drop.
+    ///
+    /// The GUI process and a separate `envyou --mcp` process both do
+    /// load-modify-save on the same `enc_state.json`; without a shared lock their
+    /// cycles interleave and one silently overwrites the other's change (and, in
+    /// the worst case, a device-keyed save lands over a just-migrated password
+    /// vault). Callers hold this guard across the whole `load` … mutate … `save`
+    /// so cooperating envyou processes serialize on the same file. The lock is a
+    /// separate sibling `.lock` file, so it never touches the vault contents.
+    pub fn lock(&self) -> Result<StoreLock> {
+        use fs2::FileExt;
+        let lock_path = self.path.with_extension("lock");
+        if let Some(parent) = lock_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false) // a zero-byte lock sentinel; never truncate it
+            .open(&lock_path)?;
+        file.lock_exclusive()?;
+        Ok(StoreLock { _file: file })
+    }
+
     /// Whether the on-disk vault at this path is password-protected (v2). Useful
     /// for the UI to decide between a "set password" and an "unlock" screen.
     pub fn is_locked_with_password(&self) -> Result<bool> {
@@ -138,6 +171,21 @@ impl Store {
 
     /// Encrypt and atomically persist state.
     pub fn save(&self, state: &EnvYouLocalState) -> Result<()> {
+        // A device-keyed Store must never overwrite a password-protected (v2)
+        // vault: a still-running `--mcp` process (opened with the device key)
+        // writing over a vault the GUI just migrated to a master password would
+        // silently strip the password protection. Refuse that downgrade. (This
+        // is race-free when the caller holds `Store::lock` across load→save.)
+        if matches!(self.key, KeySource::Device(_)) {
+            if let Ok(existing) = fs::read_to_string(&self.path) {
+                if crypto::is_password_protected(&existing).unwrap_or(false) {
+                    return Err(Error::Crypto(
+                        "refusing to overwrite a password-protected vault with a device-bound save"
+                            .into(),
+                    ));
+                }
+            }
+        }
         let plaintext = serde_json::to_vec(state)?;
         let envelope = match &self.key {
             KeySource::Device(key) => crypto::encrypt(key, &plaintext)?,
@@ -459,6 +507,91 @@ mod tests {
             .load()
             .unwrap();
         assert_eq!(reopened.settings.global_hotkey, "Ctrl+Alt+Z");
+    }
+
+    #[test]
+    fn lock_serializes_read_modify_write_across_handles() {
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let path = Arc::new(dir.path().join(STATE_FILE));
+
+        // Seed a project with a counter variable "N" = 0.
+        let seed = Store::new(path.as_ref().clone(), MasterKey::derive(b"k"));
+        let mut st = EnvYouLocalState::default();
+        let mut p = ProjectItem::new("p", "#000080", "now");
+        let pid = p.id.clone();
+        p.variables.push(EnvVariable {
+            key: "N".into(),
+            value: "0".into(),
+            comment: None,
+            is_masked: false,
+        });
+        st.projects.push(p);
+        seed.save(&st).unwrap();
+
+        // Two independent Store handles (as two processes would have) each do
+        // lock → load → increment → save. With the lock, every increment is
+        // atomic across handles, so the total is exactly iters*2; without it,
+        // interleaved load-modify-save cycles would lose updates.
+        let iters: i64 = 40;
+        let spawn = |path: Arc<std::path::PathBuf>, pid: String| {
+            std::thread::spawn(move || {
+                let store = Store::new(path.as_ref().clone(), MasterKey::derive(b"k"));
+                for _ in 0..iters {
+                    let _lock = store.lock().unwrap();
+                    let mut s = store.load().unwrap();
+                    let v = s
+                        .project_mut(&pid)
+                        .unwrap()
+                        .variables
+                        .iter_mut()
+                        .find(|v| v.key == "N")
+                        .unwrap();
+                    let n: i64 = v.value.parse().unwrap();
+                    v.value = (n + 1).to_string();
+                    store.save(&s).unwrap();
+                }
+            })
+        };
+        let t1 = spawn(Arc::clone(&path), pid.clone());
+        let t2 = spawn(Arc::clone(&path), pid.clone());
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        let n: i64 = seed
+            .load()
+            .unwrap()
+            .project(&pid)
+            .unwrap()
+            .variables
+            .iter()
+            .find(|v| v.key == "N")
+            .unwrap()
+            .value
+            .parse()
+            .unwrap();
+        assert_eq!(n, iters * 2, "lock must serialize read-modify-write across handles");
+    }
+
+    #[test]
+    fn device_save_refuses_to_clobber_password_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(STATE_FILE);
+
+        // A password (v2) vault exists on disk.
+        Store::with_password(&path, "pw")
+            .save(&EnvYouLocalState::default())
+            .unwrap();
+        let before = fs::read_to_string(&path).unwrap();
+
+        // A device-keyed save must refuse rather than strip the password.
+        let device = Store::new(&path, MasterKey::derive(b"device"));
+        assert!(device.save(&EnvYouLocalState::default()).is_err());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            before,
+            "password vault must be left intact"
+        );
     }
 
     #[test]

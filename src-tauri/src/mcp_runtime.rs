@@ -51,6 +51,9 @@ impl EnvStore for StoreAdapter {
     }
 
     fn write_env_variable(&self, project_id: &str, key: &str, value: &str) -> Result<(), String> {
+        // Hold the cross-process lock across the whole read-modify-write so a
+        // concurrent GUI edit can't be lost (and vice-versa).
+        let _lock = self.store.lock().map_err(|e| e.to_string())?;
         let mut state = self.store.load().map_err(|e| e.to_string())?;
         // Verify Pro from the signed license (not the persisted flag) so the MCP
         // path enforces the same free-tier cap even if the on-disk `isPro` was
@@ -83,6 +86,8 @@ impl EnvStore for StoreAdapter {
     }
 
     fn delete_env_variable(&self, project_id: &str, key: &str) -> Result<(), String> {
+        // Hold the cross-process lock across backup + read-modify-write.
+        let _lock = self.store.lock().map_err(|e| e.to_string())?;
         let mut state = self.store.load().map_err(|e| e.to_string())?;
         let project = state
             .project_mut(project_id)
