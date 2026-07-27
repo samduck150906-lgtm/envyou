@@ -17,7 +17,7 @@ use std::io::{BufRead, Write};
 
 use serde_json::{json, Value};
 
-use crate::core::model::{EnvVariable, McpAccess, ProjectSummary};
+use crate::core::model::{EnvVariable, EnvYouLocalState, McpAccess, ProjectSummary};
 use crate::mcp::audit::{AuditEvent, AuditOutcome, AuditSink, AuditTool};
 
 /// Protocol version advertised during `initialize`.
@@ -468,6 +468,34 @@ impl<S: EnvStore, G: ApprovalGate> McpServer<S, G> {
         let value = require_str(args, "value")?;
         let reason = optional_str(args, "reason");
 
+        // A never-share variable is fully off-limits to the AI — not just for
+        // reads. Refuse to create/overwrite it before any approval dialog, so a
+        // secret the user marked never-share can't be silently clobbered.
+        if self.policy.is_never_share(&key) {
+            self.audit(AuditEvent::new(
+                self.client_name(),
+                AuditTool::UpdateValue,
+                &project_id,
+                vec![key.clone()],
+                AuditOutcome::Denied,
+            ));
+            return Ok(tool_text(
+                &format!(
+                    "`{key}` is on envyou's never-share list and cannot be modified by an AI. \
+                     Remove it from the never-share list in Settings → AI Integrations first."
+                ),
+                true,
+            ));
+        }
+        // Reject blank or whitespace-padded keys so an AI can't create a look-alike
+        // (`\"DATABASE_URL \"`) or an empty-named variable.
+        if !EnvYouLocalState::is_valid_variable_key(&key) {
+            return Ok(tool_text(
+                "Invalid variable name: it must not be empty or have leading/trailing whitespace.",
+                true,
+            ));
+        }
+
         // Is this a create or an update? Used only to warn the user; the check
         // reads existence, never exposes a value.
         let creating = match self.store.read_env_variables(&project_id) {
@@ -555,6 +583,25 @@ impl<S: EnvStore, G: ApprovalGate> McpServer<S, G> {
         let key = require_str(args, "key")?;
         let reason = optional_str(args, "reason");
 
+        // A never-share variable can't be deleted by the AI either — refuse
+        // before any approval dialog (mirrors the read and write paths).
+        if self.policy.is_never_share(&key) {
+            self.audit(AuditEvent::new(
+                self.client_name(),
+                AuditTool::DeleteValue,
+                &project_id,
+                vec![key.clone()],
+                AuditOutcome::Denied,
+            ));
+            return Ok(tool_text(
+                &format!(
+                    "`{key}` is on envyou's never-share list and cannot be deleted by an AI. \
+                     Remove it from the never-share list in Settings → AI Integrations first."
+                ),
+                true,
+            ));
+        }
+
         let outcome = self.gate.request(&ApprovalRequest {
             client: self.client_name(),
             project_id: project_id.clone(),
@@ -640,7 +687,14 @@ where
     W: Write,
 {
     for line in reader.lines() {
-        let line = line?;
+        let line = match line {
+            Ok(l) => l,
+            // A single undecodable (non-UTF-8) line must not tear down the whole
+            // session — skip it and keep serving. Genuine IO errors (the pipe
+            // closing, etc.) still end the loop as before.
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => continue,
+            Err(e) => return Err(e),
+        };
         if line.trim().is_empty() {
             continue;
         }
@@ -1301,6 +1355,57 @@ mod tests {
     }
 
     #[test]
+    fn write_of_never_share_variable_is_refused_without_prompting() {
+        let policy = McpPolicy {
+            never_share: vec!["DATABASE_URL".into()],
+            ..open_policy()
+        };
+        let s = server_with(ApprovalOutcome::approved_all(["DATABASE_URL".into()]), policy);
+        let r = call(
+            &s,
+            r#"{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"write_env_variable","arguments":{"projectId":"p1","key":"DATABASE_URL","value":"clobbered"}}}"#,
+        );
+        assert_eq!(r["result"]["isError"], true);
+        assert!(result_text(&r).to_lowercase().contains("never-share"));
+        assert!(!result_text(&r).contains("clobbered"), "value must not leak");
+        assert!(s.store.writes.borrow().is_empty(), "never-share write persisted");
+        assert!(s.gate.seen.borrow().is_empty(), "never-share write must not prompt");
+    }
+
+    #[test]
+    fn delete_of_never_share_variable_is_refused_without_prompting() {
+        let policy = McpPolicy {
+            never_share: vec!["DATABASE_URL".into()],
+            ..open_policy()
+        };
+        let s = server_with(ApprovalOutcome::approved_all(["DATABASE_URL".into()]), policy);
+        let r = call(
+            &s,
+            r#"{"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"delete_env_variable","arguments":{"projectId":"p1","key":"DATABASE_URL"}}}"#,
+        );
+        assert_eq!(r["result"]["isError"], true);
+        assert!(result_text(&r).to_lowercase().contains("never-share"));
+        assert!(s.store.deletes.borrow().is_empty(), "never-share delete persisted");
+        assert!(s.gate.seen.borrow().is_empty(), "never-share delete must not prompt");
+    }
+
+    #[test]
+    fn write_rejects_blank_or_padded_key_without_prompting() {
+        for bad_key in ["", "DATABASE_URL ", " ", "\tK"] {
+            let s = server(ApprovalOutcome::approved_all([bad_key.to_string()]));
+            let line = format!(
+                r#"{{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{{"name":"write_env_variable","arguments":{{"projectId":"p1","key":{key},"value":"v"}}}}}}"#,
+                key = serde_json::to_string(bad_key).unwrap(),
+            );
+            let r = call(&s, &line);
+            assert_eq!(r["result"]["isError"], true, "key {bad_key:?} should be rejected");
+            assert!(result_text(&r).to_lowercase().contains("invalid variable name"));
+            assert!(s.store.writes.borrow().is_empty(), "invalid key persisted: {bad_key:?}");
+            assert!(s.gate.seen.borrow().is_empty(), "invalid key prompted: {bad_key:?}");
+        }
+    }
+
+    #[test]
     fn write_timeout_is_fail_closed() {
         let s = server(ApprovalOutcome::Timeout);
         let r = call(
@@ -1550,5 +1655,21 @@ mod tests {
         let out = String::from_utf8(out).unwrap();
         // Two responses (the notification produced none).
         assert_eq!(out.lines().count(), 2);
+    }
+
+    #[test]
+    fn serve_stdio_skips_undecodable_line_and_keeps_serving() {
+        let s = server(ApprovalOutcome::approved_all([]));
+        // A non-UTF-8 line must not tear down the session: the following valid
+        // request still gets a response.
+        let mut input: Vec<u8> = vec![0xff, 0xfe, 0xfd, b'\n'];
+        input.extend_from_slice(br#"{"jsonrpc":"2.0","id":9,"method":"tools/list"}"#);
+        input.push(b'\n');
+        let mut out = Vec::new();
+        serve_stdio(&s, std::io::Cursor::new(input), &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(out.lines().count(), 1, "valid line after bad bytes must be answered");
+        assert!(out.contains("\"id\":9"));
+        assert!(out.contains("tools"));
     }
 }

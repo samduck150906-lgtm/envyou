@@ -226,14 +226,27 @@ impl EnvYouLocalState {
 
     /// Whether a new variable may be added to the given project under the
     /// current tier.
+    ///
+    /// Returns `false` for an unknown project **regardless of tier** — the Pro
+    /// bypass lifts the per-project cap, not the requirement that the project
+    /// exist. (A Pro-only early return here made `can_write_variable` report a
+    /// nonexistent project as writable, contradicting its documented contract.)
     pub fn can_add_variable(&self, project_id: &str) -> bool {
-        if self.license.is_pro {
-            return true;
-        }
         match self.project(project_id) {
-            Some(p) => p.variables.len() < FREE_MAX_VARS_PER_PROJECT,
+            Some(p) => self.license.is_pro || p.variables.len() < FREE_MAX_VARS_PER_PROJECT,
             None => false,
         }
+    }
+
+    /// Whether `key` is an acceptable environment-variable name to store: it must
+    /// be non-empty and free of leading/trailing whitespace.
+    ///
+    /// This blocks two look-alike/spoofing shapes an MCP client could otherwise
+    /// create: a blank key (`""`) and a padded duplicate like `"DATABASE_URL "`
+    /// that renders identically to a real variable in the approval dialog while
+    /// being a distinct key in storage.
+    pub fn is_valid_variable_key(key: &str) -> bool {
+        !key.is_empty() && key.trim() == key
     }
 
     /// Whether a write (insert-or-update) of `key` into `project_id` is allowed
@@ -367,11 +380,33 @@ mod tests {
 
     #[test]
     fn can_write_variable_is_false_for_unknown_project() {
-        let s = EnvYouLocalState::default();
+        let mut s = EnvYouLocalState::default();
         assert!(
             !s.can_write_variable("no-such-project", "K"),
             "an unknown project must not be writable"
         );
+        // Pro must not turn a nonexistent project writable — the tier bypass
+        // lifts the cap, not the project-exists requirement.
+        s.license.is_pro = true;
+        assert!(
+            !s.can_write_variable("no-such-project", "K"),
+            "an unknown project must not be writable even on Pro"
+        );
+        assert!(
+            !s.can_add_variable("no-such-project"),
+            "can_add_variable must be false for an unknown project even on Pro"
+        );
+    }
+
+    #[test]
+    fn rejects_blank_and_padded_variable_keys() {
+        assert!(!EnvYouLocalState::is_valid_variable_key(""));
+        assert!(!EnvYouLocalState::is_valid_variable_key("   "));
+        assert!(!EnvYouLocalState::is_valid_variable_key("DATABASE_URL "));
+        assert!(!EnvYouLocalState::is_valid_variable_key(" DATABASE_URL"));
+        assert!(!EnvYouLocalState::is_valid_variable_key("\tKEY"));
+        assert!(EnvYouLocalState::is_valid_variable_key("DATABASE_URL"));
+        assert!(EnvYouLocalState::is_valid_variable_key("A_B_C"));
     }
 
     #[test]
