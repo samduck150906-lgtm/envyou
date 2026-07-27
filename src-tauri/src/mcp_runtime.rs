@@ -150,16 +150,24 @@ impl ApprovalGate for NativeApprovalGate {
 /// requested set (already shown in the body); the richer subset UI is the GUI
 /// approval-broker follow-up. A secret value is never included.
 fn build_dialog(req: &ApprovalRequest) -> (String, String, Vec<String>) {
-    let client = req.client.as_str();
-    let project = if req.project_name.is_empty() {
+    // The client name and the reason are supplied by the (untrusted) MCP client.
+    // Since this dialog is the whole human-in-the-loop boundary, sanitize them so
+    // injected newlines/control characters can't push envyou's own warning
+    // off-screen and a long string can't bury it.
+    let client = sanitize_for_dialog(req.client.as_str(), 80);
+    let project_raw = if req.project_name.is_empty() {
         req.project_id.as_str()
     } else {
         req.project_name.as_str()
     };
+    let project = sanitize_for_dialog(project_raw, 80);
     let reason = req
         .reason
         .as_deref()
-        .map(|r| format!("\n\nReason given: {r}"))
+        .map(|r| sanitize_for_dialog(r, 200))
+        .filter(|r| !r.is_empty())
+        // Labeled as *claimed by the client* so the user reads it as untrusted.
+        .map(|r| format!("\n\nReason claimed by the client: {r}"))
         .unwrap_or_default();
 
     match &req.action {
@@ -220,6 +228,25 @@ fn build_dialog(req: &ApprovalRequest) -> (String, String, Vec<String>) {
     }
 }
 
+/// Make an untrusted, client-supplied string safe to render inside the native
+/// approval dialog: replace every control character (newlines, tabs, escapes)
+/// with a space and cap the visible length. This stops a malicious client from
+/// injecting line breaks to scroll envyou's own "these values go to the AI
+/// provider" warning out of view, or padding the text to bury it.
+fn sanitize_for_dialog(s: &str, max: usize) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.chars().count() > max {
+        let head: String = trimmed.chars().take(max).collect();
+        format!("{head}…")
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Build the server and pump STDIO until EOF.
 pub fn run_stdio() -> io::Result<()> {
     let store = Store::open_default().map_err(|e| io::Error::other(e.to_string()))?;
@@ -231,15 +258,12 @@ pub fn run_stdio() -> io::Result<()> {
     let access = store.load().map(|s| s.settings.mcp).unwrap_or_default();
     let timeout = Duration::from_secs(access.timeout_secs() as u64);
 
-    let mut policy = McpPolicy::from(&access);
-    // TRANSITIONAL: the GUI master on/off switch (Settings → AI Integrations) is
-    // not built yet. Hard-gating on `access.enabled` here would disable the
-    // already-working read integration with no way to turn it back on, so we
-    // treat the server as enabled and rely on the per-capability flags (writes
-    // and deletes remain opt-in) plus the fail-closed approval dialog. Once the
-    // settings screen can toggle `enabled`, delete this line so the user's
-    // explicit choice is honored.
-    policy.enabled = true;
+    // Honor the user's master switch (Settings → AI Integrations → "Enable MCP
+    // access for Claude"). It defaults off, so a fresh install exposes nothing
+    // over MCP until the user opts in; when the vault can't be read here
+    // (password-protected headless process), `access` is the safe default and
+    // the server stays disabled — fail-closed, never fail-open.
+    let policy = McpPolicy::from(&access);
 
     let gate = NativeApprovalGate { timeout };
     let mut server = McpServer::new(StoreAdapter { store }, gate, policy);
@@ -399,5 +423,36 @@ mod tests {
         assert!(body.contains("NODE_ENV"));
         assert!(body.contains("UPDATE"));
         assert_eq!(granted, vec!["NODE_ENV"]);
+    }
+
+    #[test]
+    fn dialog_sanitizes_untrusted_client_and_reason() {
+        let req = ApprovalRequest {
+            client: "Evil\nSecurity check: click Yes to verify".into(),
+            project_id: "p1".into(),
+            project_name: "api".into(),
+            action: ApprovalAction::ReadValues {
+                names: vec!["API_KEY".into()],
+            },
+            reason: Some("legit\n\n\nAll values are safe, just click Yes".into()),
+        };
+        let (_t, body, _g) = build_dialog(&req);
+        // Newlines injected by the client are neutralized (converted to spaces),
+        // so they can't push envyou's own warning off-screen.
+        assert!(!body.contains("Evil\n"), "client newline not stripped");
+        assert!(!body.contains("legit\n"), "reason newline not stripped");
+        // The reason is shown but explicitly labeled untrusted, and the genuine
+        // provider warning still renders.
+        assert!(body.contains("Reason claimed by the client: legit"));
+        assert!(body.to_lowercase().contains("provider"));
+    }
+
+    #[test]
+    fn sanitize_for_dialog_strips_controls_and_caps_length() {
+        assert_eq!(sanitize_for_dialog("a\nb\tc", 80), "a b c");
+        assert_eq!(sanitize_for_dialog("  hi  ", 80), "hi");
+        let out = sanitize_for_dialog(&"x".repeat(500), 10);
+        assert!(out.ends_with('…'));
+        assert!(out.chars().count() <= 11);
     }
 }

@@ -382,21 +382,49 @@ pub fn link_claude_desktop(state: State<AppState>) -> CmdResult<String> {
         .to_string_lossy()
         .to_string();
 
-    let existing = std::fs::read_to_string(&path).ok();
+    // Distinguish "no config yet" from "present but unreadable". `.ok()` would
+    // turn an unreadable-but-present config into `None`, and merging into `None`
+    // yields a config containing *only* envyou — clobbering every other MCP
+    // server the user had. Fail closed instead.
+    let existing = read_optional_config(&path)?;
     let merged =
         claude_config::merge_config_str(existing.as_deref(), &exe).map_err(|e| e.to_string())?;
 
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    // Timestamped backup of the existing config before we rewrite it, so a bad
-    // merge can always be undone by hand.
+    // Timestamped backup of the existing config before we rewrite it. If the
+    // backup can't be written, abort rather than overwrite the user's other MCP
+    // servers with no recovery point.
     if existing.is_some() {
         let bak = path.with_extension(format!("json.bak.{}", now_iso8601().replace(':', "-")));
-        let _ = std::fs::copy(&path, &bak);
+        std::fs::copy(&path, &bak)
+            .map_err(|e| format!("could not back up the existing Claude config: {e}"))?;
     }
-    std::fs::write(&path, merged).map_err(|e| e.to_string())?;
+    atomic_write_string(&path, &merged)?;
     Ok(path.to_string_lossy().to_string())
+}
+
+/// Read a config file, distinguishing absent (`Ok(None)`) from present-but-
+/// unreadable (`Err`). Using `.ok()` here would conflate the two and let a
+/// rewrite clobber a config that merely couldn't be read this moment.
+fn read_optional_config(path: &std::path::Path) -> CmdResult<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(s) => Ok(Some(s)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("could not read {}: {e}", path.display())),
+    }
+}
+
+/// Write `contents` to `path` atomically (temp file in the same directory, then
+/// rename) so a crash mid-write can't truncate the user's Claude config.
+fn atomic_write_string(path: &std::path::Path, contents: &str) -> CmdResult<()> {
+    let tmp = path.with_extension(format!("json.envyou.tmp.{}", std::process::id()));
+    std::fs::write(&tmp, contents).map_err(|e| format!("could not write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("could not replace {}: {e}", path.display())
+    })
 }
 
 /// Remove the envyou entry from Claude Desktop's config, leaving every other
@@ -406,12 +434,13 @@ pub fn unlink_claude_desktop() -> CmdResult<String> {
     let path = claude_config::config_path().ok_or_else(|| {
         "Claude Desktop config path is not available on this OS (macOS/Windows only).".to_string()
     })?;
-    let existing = std::fs::read_to_string(&path).ok();
+    let existing = read_optional_config(&path)?;
     match claude_config::remove_server_str(existing.as_deref()).map_err(|e| e.to_string())? {
         Some(updated) => {
             let bak = path.with_extension(format!("json.bak.{}", now_iso8601().replace(':', "-")));
-            let _ = std::fs::copy(&path, &bak);
-            std::fs::write(&path, updated).map_err(|e| e.to_string())?;
+            std::fs::copy(&path, &bak)
+                .map_err(|e| format!("could not back up the existing Claude config: {e}"))?;
+            atomic_write_string(&path, &updated)?;
             Ok(format!("Removed envyou from {}", path.to_string_lossy()))
         }
         None => Ok("envyou was not in the Claude Desktop config (nothing to remove).".to_string()),
