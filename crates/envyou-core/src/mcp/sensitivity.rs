@@ -9,9 +9,9 @@ const SENSITIVE_MARKERS: &[&str] = &[
     "SECRET",
     "PASSWORD",
     "PASSWD",
+    "PASSPHRASE",
     "TOKEN",
-    "PRIVATE_KEY",
-    "PRIVATEKEY",
+    "PRIVATE",
     "API_KEY",
     "APIKEY",
     "ACCESS_KEY",
@@ -27,6 +27,24 @@ const SENSITIVE_MARKERS: &[&str] = &[
     "SIGNING",
     "CERT",
     "SSN",
+    // A bare `KEY` catches the very common `STRIPE_KEY` / `OPENAI_KEY` /
+    // `ENCRYPTION_KEY` shapes the anchored `*_KEY` markers above miss. It can
+    // over-flag names like `MONKEY`, but this only strengthens a warning — it
+    // never gates access — so a false positive is cheap and a miss is not.
+    "KEY",
+    // GitHub personal access tokens. Spelled out in full rather than a bare
+    // `PAT`, which would also match `BASE_PATH` / `PATH`.
+    "GITHUB_PAT",
+    "GH_PAT",
+    "JWT",
+    "BEARER",
+    "WEBHOOK",
+    "SALT",
+    "SEED",
+    "MNEMONIC",
+    "PIN",
+    "OTP",
+    "ENCRYPT",
 ];
 
 /// Whether a variable name looks like it holds a credential/secret, by a simple
@@ -59,11 +77,41 @@ mod tests {
     }
 
     #[test]
+    fn flags_credential_shapes_missing_from_anchored_markers() {
+        // Names that the earlier `*_KEY`-anchored list let through even though
+        // they clearly hold credentials (see MCP review finding).
+        for k in [
+            "STRIPE_KEY",
+            "OPENAI_KEY",
+            "ENCRYPTION_KEY",
+            "GITHUB_PAT",
+            "GH_PAT",
+            "JWT",
+            "APP_JWT",
+            "SEED_PHRASE",
+            "WALLET_MNEMONIC",
+            "AWS_SESSION_TOKEN",
+            "STRIPE_WEBHOOK_SECRET",
+            "HMAC_SALT",
+            "USER_PIN",
+            "totp_otp",
+            "BEARER_TOKEN",
+        ] {
+            assert!(is_sensitive_name(k), "expected {k} to be flagged sensitive");
+        }
+    }
+
+    #[test]
     fn does_not_flag_obviously_public_names() {
         assert!(!is_sensitive_name("NODE_ENV"));
         assert!(!is_sensitive_name("PORT"));
         assert!(!is_sensitive_name("NEXT_PUBLIC_URL"));
         assert!(!is_sensitive_name("LOG_LEVEL"));
+        // `_PAT` must not fire on `PATH`, the classic false-positive.
+        assert!(!is_sensitive_name("PATH"));
+        assert!(!is_sensitive_name("BASE_PATH"));
+        assert!(!is_sensitive_name("HOSTNAME"));
+        assert!(!is_sensitive_name("TIMEOUT"));
     }
 
     #[test]

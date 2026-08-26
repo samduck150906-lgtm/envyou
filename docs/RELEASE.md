@@ -124,3 +124,59 @@ Tauri + Rust core, fully open source. No telemetry.
 
 ### Tests
 - Core suite 33 → 53; workspace 58 total, all passing.
+
+---
+
+## Signing configuration (v0.1.4+)
+
+The release pipeline is **fail-closed**: a tag push runs
+`scripts/release-preflight.sh --mode production`, which refuses to build when any
+required signing secret is missing. Until these are set, a production release
+cannot complete — by design. Build RC artifacts instead (workflow_dispatch,
+mode `rc`); they are named `UNSIGNED-…` / `…-UNSIGNED.mcpb` and are never
+attached to a GitHub Release.
+
+### Required repository secrets
+
+Exactly the secrets the workflows reference — nothing aspirational.
+
+**macOS** (`.github/workflows/mcpb.yml`, `release.yml`)
+
+| Secret | Used for |
+|---|---|
+| `APPLE_CERTIFICATE_P12_BASE64` | Developer ID cert, base64 of the `.p12` |
+| `APPLE_CERTIFICATE_PASSWORD` | Password for that `.p12` |
+| `APPLE_SIGNING_IDENTITY` | e.g. `Developer ID Application: … (TEAMID)` |
+| `APPLE_ID` | Apple ID used for notarization |
+| `APPLE_TEAM_ID` | Apple Developer team id |
+| `APPLE_APP_PASSWORD` | App-specific password for notarytool |
+
+`release.yml` passes `APPLE_CERTIFICATE_P12_BASE64` to tauri-action as
+`APPLE_CERTIFICATE` and `APPLE_APP_PASSWORD` as `APPLE_PASSWORD` — those are the
+names tauri-action expects. Store them under the names in the table.
+
+**Windows** (`.github/workflows/mcpb.yml`)
+
+| Secret | Used for |
+|---|---|
+| `WINDOWS_CERT_PFX_BASE64` | Code-signing cert, base64 of the `.pfx` |
+| `WINDOWS_CERT_PASSWORD` | Password for that `.pfx` |
+
+`GITHUB_TOKEN` is provided automatically; it is not something you configure.
+
+> **Still to wire:** Windows installer (`.msi`) signing goes through Tauri's
+> `bundle.windows.certificateThumbprint` in `src-tauri/tauri.conf.json`, not
+> through an env var. That field is intentionally left unset — do not invent a
+> thumbprint. Set it when the certificate exists; `mcpb.yml` already signs the
+> Windows *binary* from `WINDOWS_CERT_PFX_BASE64`.
+
+### Checking configuration without leaking anything
+
+```bash
+scripts/release-preflight.sh --mode production   # fails if anything is missing
+scripts/release-preflight.sh --mode rc           # warns, allows an UNSIGNED build
+scripts/release-preflight.sh --version-only      # just the version cross-check
+```
+
+It reports each secret as `SET` or `MISSING` and never prints a value.
+

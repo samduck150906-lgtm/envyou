@@ -113,6 +113,7 @@ fn load_config() -> Config {
 
 /// A handler failure, tagged so `route` can pick the HTTP status: transient →
 /// 503 (Paddle retries), permanent → 200 (don't retry; log for the operator).
+#[derive(Debug)]
 struct HErr {
     transient: bool,
     msg: String,
@@ -279,16 +280,30 @@ fn main() {
 }
 
 fn run_server() {
-    let cfg = load_config();
-    let agent = http_agent();
+    use std::sync::Arc;
+
+    let cfg = Arc::new(load_config());
     let port = env_or("PORT", "8080");
     let addr = format!("0.0.0.0:{port}");
-    let server = tiny_http::Server::http(addr.as_str()).unwrap_or_else(|e| {
+    let server = Arc::new(tiny_http::Server::http(addr.as_str()).unwrap_or_else(|e| {
         eprintln!("FATAL: could not bind {addr}: {e}");
         std::process::exit(1);
-    });
+    }));
+
+    // Handle requests on a small worker pool. The loop used to be single-threaded
+    // with no socket read timeout, so one client that sent headers and then
+    // stalled the body wedged *every* subsequent delivery — including /health.
+    // With N workers, a stalled connection ties up only one thread; issuance and
+    // health stay responsive. tiny_http's Server is Send + Sync and supports
+    // concurrent recv().
+    let workers: usize = env_or("WORKER_THREADS", "4")
+        .parse()
+        .ok()
+        .filter(|&n| n >= 1)
+        .unwrap_or(4);
+
     eprintln!(
-        "paddle-webhook listening on {addr} (PRICE_LIFETIME={lifetime} PRICE_ANNUAL={annual})",
+        "paddle-webhook listening on {addr} ({workers} workers, PRICE_LIFETIME={lifetime} PRICE_ANNUAL={annual})",
         lifetime = cfg.price_lifetime,
         annual = if cfg.price_annual.is_empty() {
             "(unset)"
@@ -297,11 +312,28 @@ fn run_server() {
         },
     );
 
-    for mut request in server.incoming_requests() {
-        let (status, body) = route(&mut request, &cfg, &agent);
-        let response =
-            tiny_http::Response::from_string(body).with_status_code(tiny_http::StatusCode(status));
-        let _ = request.respond(response);
+    let mut handles = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        let server = Arc::clone(&server);
+        let cfg = Arc::clone(&cfg);
+        // Each worker keeps its own HTTP agent (independent connection pool).
+        let agent = http_agent();
+        handles.push(std::thread::spawn(move || loop {
+            let mut request = match server.recv() {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("recv error: {e}");
+                    continue;
+                }
+            };
+            let (status, body) = route(&mut request, &cfg, &agent);
+            let response = tiny_http::Response::from_string(body)
+                .with_status_code(tiny_http::StatusCode(status));
+            let _ = request.respond(response);
+        }));
+    }
+    for h in handles {
+        let _ = h.join();
     }
 }
 
@@ -542,7 +574,10 @@ fn handle_transaction(cfg: &Config, agent: &ureq::Agent, event: &Value) -> Resul
     };
 
     send_license_email(cfg, agent, &email, &code)?;
-    eprintln!("issued license {code} to {email}");
+    // Never log the full code next to the email: together they are exactly the
+    // credential pair `activate_license` accepts, and server logs may be drained
+    // elsewhere. Redact the code.
+    eprintln!("issued license {} to {email}", redact_code(&code));
     Ok(format!("license issued to {email}"))
 }
 
@@ -557,7 +592,9 @@ fn handle_adjustment(cfg: &Config, agent: &ureq::Agent, event: &Value) -> Result
 
     let action = data.get("action").and_then(Value::as_str).unwrap_or("");
     if action != "refund" && action != "chargeback" {
-        return Ok(format!("adjustment action {action} does not revoke a license; ignored"));
+        return Ok(format!(
+            "adjustment action {action} does not revoke a license; ignored"
+        ));
     }
 
     let txn = data
@@ -565,10 +602,33 @@ fn handle_adjustment(cfg: &Config, agent: &ureq::Agent, event: &Value) -> Result
         .and_then(Value::as_str)
         .ok_or_else(|| HErr::permanent("adjustment has no transaction_id"))?;
 
+    // A *partial* refund (goodwill / VAT correction) must not kill a paid
+    // license — only a full refund does. Chargebacks revoke regardless of type.
+    // Default to "full" so an adjustment that omits `type` keeps prior behavior.
+    let adj_type = data.get("type").and_then(Value::as_str).unwrap_or("full");
+    if action == "refund" && adj_type == "partial" {
+        eprintln!("ALERT: partial refund on transaction {txn}; license left active");
+        return Ok(format!(
+            "partial refund on transaction {txn}; license left active"
+        ));
+    }
+
     let Some(existing) = sb_get_by_txn(agent, cfg, txn)? else {
-        // No license was ever issued for this transaction (e.g. it never
-        // matched a configured price) — nothing to revoke.
-        return Ok(format!("no license for transaction {txn}; nothing to revoke"));
+        // No license row for this transaction *yet*. This is either a genuine
+        // non-license transaction or — the dangerous case — a refund/chargeback
+        // that arrived before, or raced, the `transaction.completed` that mints
+        // the license (Paddle does not guarantee ordering, and a transient mint
+        // failure is retried). Acking 200 here would let that later mint produce
+        // an ACTIVE license for a refunded purchase. Return a transient error so
+        // Paddle re-delivers the adjustment until the license exists to revoke;
+        // Paddle bounds its own retries, so a truly license-less transaction
+        // simply ages out of the retry schedule.
+        eprintln!(
+            "ALERT: {action} for transaction {txn} with no license row yet; asking Paddle to retry"
+        );
+        return Err(HErr::transient(format!(
+            "no license row for transaction {txn} yet; retry so a refund can't precede its mint"
+        )));
     };
     let code = existing
         .get("license_code")
@@ -576,12 +636,15 @@ fn handle_adjustment(cfg: &Config, agent: &ureq::Agent, event: &Value) -> Result
         .unwrap_or("");
     let status = existing.get("status").and_then(Value::as_str).unwrap_or("");
     if status == "revoked" {
-        return Ok(format!("license {code} already revoked"));
+        return Ok(format!("license {} already revoked", redact_code(code)));
     }
 
     sb_revoke_by_txn(agent, cfg, txn)?;
-    eprintln!("revoked license {code} for transaction {txn} ({action})");
-    Ok(format!("license {code} revoked ({action})"))
+    eprintln!(
+        "revoked license {} for transaction {txn} ({action})",
+        redact_code(code)
+    );
+    Ok(format!("license {} revoked ({action})", redact_code(code)))
 }
 
 /// Coarse but sane email-shape check: exactly one `@`, non-empty local and
@@ -668,13 +731,19 @@ fn send_license_email(cfg: &Config, agent: &ureq::Agent, to: &str, code: &str) -
          라이선스 코드: {code}\n\
          활성화: envyou를 다운로드해 실행하고 \"Activate Pro\"에서 위 이메일과 코드를 입력하세요.\n",
     );
+    // `to` is buyer-controlled (custom_data.license_email); escape it before it
+    // lands in the HTML body so it can't inject markup. `code` is server-minted
+    // from a safe alphabet but is escaped too for defense in depth. The deep
+    // link is percent-encoded via `enc`, so it's already safe in the href.
+    let to_html = html_escape(to);
+    let code_html = html_escape(code);
     let html = format!(
         "<div style=\"font-family:system-ui,Segoe UI,Arial,sans-serif;max-width:520px;margin:auto;color:#111\">\
          <h2>Thanks for purchasing envyou Pro!</h2>\
          <p>Your lifetime license is ready.</p>\
-         <p style=\"margin:4px 0\"><b>License email</b><br>{to}</p>\
+         <p style=\"margin:4px 0\"><b>License email</b><br>{to_html}</p>\
          <p style=\"margin:4px 0\"><b>License code</b><br>\
-           <span style=\"font-size:20px;font-family:ui-monospace,Menlo,Consolas,monospace;letter-spacing:1px;background:#f2f2f2;padding:6px 10px;border-radius:6px;display:inline-block\">{code}</span></p>\
+           <span style=\"font-size:20px;font-family:ui-monospace,Menlo,Consolas,monospace;letter-spacing:1px;background:#f2f2f2;padding:6px 10px;border-radius:6px;display:inline-block\">{code_html}</span></p>\
          <p style=\"margin:18px 0\">\
            <a href=\"https://envyou.dev/#download\" style=\"background:#000080;color:#fff;text-decoration:none;padding:10px 16px;border-radius:6px;display:inline-block\">Download envyou</a>\
            &nbsp;\
@@ -830,15 +899,18 @@ fn cli_set_status(
 
 fn verify_signature(secret: &str, header: &str, body: &str, now: u64, max_age: u64) -> bool {
     let mut ts = "";
-    let mut h1 = "";
+    // Paddle can include more than one `h1=` during a webhook-secret rotation
+    // (both the old and new signatures). Collect them all and accept if any
+    // matches, so deliveries in the rotation window aren't rejected.
+    let mut h1s: Vec<&str> = Vec::new();
     for part in header.split(';') {
         if let Some(v) = part.strip_prefix("ts=") {
             ts = v.trim();
         } else if let Some(v) = part.strip_prefix("h1=") {
-            h1 = v.trim();
+            h1s.push(v.trim());
         }
     }
-    if ts.is_empty() || h1.is_empty() {
+    if ts.is_empty() || h1s.iter().all(|h| h.is_empty()) {
         return false;
     }
     match ts.parse::<u64>() {
@@ -858,7 +930,8 @@ fn verify_signature(secret: &str, header: &str, body: &str, now: u64, max_age: u
     };
     mac.update(signed.as_bytes());
     let expected = hex_encode(&mac.finalize().into_bytes());
-    constant_time_eq(expected.as_bytes(), h1.as_bytes())
+    h1s.iter()
+        .any(|h1| constant_time_eq(expected.as_bytes(), h1.as_bytes()))
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -867,6 +940,25 @@ fn hex_encode(bytes: &[u8]) -> String {
         s.push_str(&format!("{b:02x}"));
     }
     s
+}
+
+/// Redact a license code for logs: keep only the `ENVY-XXXX` prefix and mask the
+/// rest, so logs (and any downstream log drain) never carry a working code.
+fn redact_code(code: &str) -> String {
+    let mut parts = code.splitn(3, '-');
+    match (parts.next(), parts.next()) {
+        (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() => format!("{a}-{b}-…"),
+        _ => "…".to_string(),
+    }
+}
+
+/// Minimal HTML-escaping for interpolating untrusted text into an email body.
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -921,6 +1013,181 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    /// A stand-in Supabase: answers `GET /rest/v1/licenses?...` with whatever
+    /// rows the test queued, and records every `PATCH` (the revoke). Lets the
+    /// refund path be exercised end-to-end without network or credentials.
+    struct FakeSupabase {
+        url: String,
+        patches: Arc<AtomicUsize>,
+        _thread: std::thread::JoinHandle<()>,
+    }
+
+    impl FakeSupabase {
+        /// `rows` is the JSON array body returned to each GET, in order; the
+        /// last entry is reused once exhausted.
+        fn start(rows: Vec<&'static str>) -> FakeSupabase {
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", server.server_addr());
+            let patches = Arc::new(AtomicUsize::new(0));
+            let patches_t = Arc::clone(&patches);
+            let rows = Arc::new(Mutex::new(rows));
+            let thread = std::thread::spawn(move || {
+                let mut i = 0usize;
+                // Bounded so a hung test can't leak the thread forever.
+                for _ in 0..16 {
+                    let Ok(req) = server.recv() else { return };
+                    let body = match req.method() {
+                        tiny_http::Method::Patch => {
+                            patches_t.fetch_add(1, Ordering::SeqCst);
+                            "[]".to_string()
+                        }
+                        _ => {
+                            let guard = rows.lock().unwrap();
+                            let body = guard[i.min(guard.len() - 1)].to_string();
+                            i += 1;
+                            body
+                        }
+                    };
+                    let resp = tiny_http::Response::from_string(body).with_header(
+                        tiny_http::Header::from_bytes(
+                            &b"Content-Type"[..],
+                            &b"application/json"[..],
+                        )
+                        .unwrap(),
+                    );
+                    let _ = req.respond(resp);
+                }
+            });
+            FakeSupabase {
+                url,
+                patches,
+                _thread: thread,
+            }
+        }
+
+        fn patch_count(&self) -> usize {
+            self.patches.load(Ordering::SeqCst)
+        }
+    }
+
+    fn test_cfg(supabase_url: String) -> Config {
+        Config {
+            webhook_secret: "whsec".into(),
+            signing_seed: [7u8; 32],
+            paddle_api_key: "pk".into(),
+            paddle_api_base: "http://127.0.0.1:1".into(),
+            resend_api_key: "rk".into(),
+            email_from: "envyou <no-reply@example.com>".into(),
+            price_lifetime: "pri_life".into(),
+            price_annual: "pri_annual".into(),
+            max_sig_age: 300,
+            supabase_url,
+            supabase_service_key: "svc".into(),
+        }
+    }
+
+    fn adjustment(action: &str, adj_type: &str, txn: &str) -> Value {
+        json!({
+            "event_type": "adjustment.created",
+            "data": { "action": action, "type": adj_type, "transaction_id": txn }
+        })
+    }
+
+    #[test]
+    fn refund_before_mint_is_transient_so_paddle_retries() {
+        // The race: the refund lands before `transaction.completed` created the
+        // license row. Acking it would leave an ACTIVE license for a refunded
+        // purchase, so the handler must ask Paddle to redeliver.
+        let sb = FakeSupabase::start(vec!["[]"]);
+        let cfg = test_cfg(sb.url.clone());
+        let agent = ureq::AgentBuilder::new().build();
+
+        let err = handle_adjustment(&cfg, &agent, &adjustment("refund", "full", "txn_1"))
+            .expect_err("a refund with no license row must not be acked");
+        assert!(
+            err.transient,
+            "must be transient (503) so Paddle retries, not permanent (200)"
+        );
+        assert_eq!(sb.patch_count(), 0, "nothing to revoke yet");
+    }
+
+    #[test]
+    fn refund_after_mint_revokes_and_replay_is_idempotent() {
+        // Same transaction, three deliveries: no row yet → retry; row active →
+        // revoke; replay of the already-revoked row → ack without a second write.
+        let sb = FakeSupabase::start(vec![
+            "[]",
+            r#"[{"license_code":"ENVY-AAAA-BBBB-CCCC-DDDD","status":"active"}]"#,
+            r#"[{"license_code":"ENVY-AAAA-BBBB-CCCC-DDDD","status":"revoked"}]"#,
+        ]);
+        let cfg = test_cfg(sb.url.clone());
+        let agent = ureq::AgentBuilder::new().build();
+        let ev = adjustment("refund", "full", "txn_2");
+
+        assert!(
+            handle_adjustment(&cfg, &agent, &ev)
+                .expect_err("no row yet")
+                .transient
+        );
+        assert_eq!(sb.patch_count(), 0);
+
+        let msg = handle_adjustment(&cfg, &agent, &ev).expect("row exists; revoke must succeed");
+        assert!(msg.contains("revoked"), "{msg}");
+        assert_eq!(sb.patch_count(), 1, "revoke must reach Supabase");
+        assert!(
+            !msg.contains("BBBB"),
+            "license code must be redacted in the handler's message: {msg}"
+        );
+
+        let msg = handle_adjustment(&cfg, &agent, &ev).expect("replay must be acked, not retried");
+        assert!(msg.contains("already revoked"), "{msg}");
+        assert_eq!(sb.patch_count(), 1, "replay must not write again");
+    }
+
+    #[test]
+    fn partial_refund_leaves_a_paid_license_active() {
+        // A goodwill/VAT partial refund is not a cancellation.
+        let sb = FakeSupabase::start(vec![
+            r#"[{"license_code":"ENVY-AAAA-BBBB-CCCC-DDDD","status":"active"}]"#,
+        ]);
+        let cfg = test_cfg(sb.url.clone());
+        let agent = ureq::AgentBuilder::new().build();
+
+        let msg = handle_adjustment(&cfg, &agent, &adjustment("refund", "partial", "txn_3"))
+            .expect("partial refund is acked");
+        assert!(msg.contains("left active"), "{msg}");
+        assert_eq!(sb.patch_count(), 0, "a partial refund must not revoke");
+    }
+
+    #[test]
+    fn chargeback_revokes_even_when_typed_partial() {
+        // A chargeback is adversarial: revoke regardless of adjustment type.
+        let sb = FakeSupabase::start(vec![
+            r#"[{"license_code":"ENVY-AAAA-BBBB-CCCC-DDDD","status":"active"}]"#,
+        ]);
+        let cfg = test_cfg(sb.url.clone());
+        let agent = ureq::AgentBuilder::new().build();
+
+        let msg = handle_adjustment(&cfg, &agent, &adjustment("chargeback", "partial", "txn_4"))
+            .expect("chargeback is handled");
+        assert!(msg.contains("revoked"), "{msg}");
+        assert_eq!(sb.patch_count(), 1);
+    }
+
+    #[test]
+    fn non_revoking_adjustment_is_ignored_without_touching_supabase() {
+        let sb = FakeSupabase::start(vec!["[]"]);
+        let cfg = test_cfg(sb.url.clone());
+        let agent = ureq::AgentBuilder::new().build();
+
+        let msg = handle_adjustment(&cfg, &agent, &adjustment("credit", "partial", "txn_5"))
+            .expect("credit adjustments are ignored");
+        assert!(msg.contains("does not revoke"), "{msg}");
+        assert_eq!(sb.patch_count(), 0);
+    }
 
     fn sign(secret: &str, ts: u64, body: &str) -> String {
         let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();
@@ -993,6 +1260,40 @@ mod tests {
             1_700_000_000,
             300
         ));
+    }
+
+    #[test]
+    fn multiple_h1_accepts_if_any_matches() {
+        // Paddle sends both old and new h1 during secret rotation. A header
+        // carrying a stale (wrong) h1 alongside the correct one must verify.
+        let now = 1_700_000_000;
+        let good = sign("sec", now, "body");
+        // `good` is "ts=..;h1=<correct>". Splice in a bogus h1 before the real one.
+        let ts_part = good.split(';').next().unwrap();
+        let correct_h1 = good.split("h1=").nth(1).unwrap();
+        let hdr = format!("{ts_part};h1=deadbeef;h1={correct_h1}");
+        assert!(verify_signature("sec", &hdr, "body", now, 300));
+        // But two wrong signatures still fail.
+        let bad = format!("{ts_part};h1=deadbeef;h1=cafebabe");
+        assert!(!verify_signature("sec", &bad, "body", now, 300));
+    }
+
+    #[test]
+    fn redact_code_masks_all_but_prefix() {
+        assert_eq!(redact_code("ENVY-K7M4-9Q2P-D8X6-R3TA"), "ENVY-K7M4-…");
+        assert_eq!(redact_code(""), "…");
+        assert_eq!(redact_code("ENVY"), "…");
+        // Whatever it returns, it must never contain the later, secret groups.
+        assert!(!redact_code("ENVY-K7M4-9Q2P-D8X6-R3TA").contains("9Q2P"));
+    }
+
+    #[test]
+    fn html_escape_neutralizes_markup() {
+        assert_eq!(
+            html_escape("<b>x</b>&\"'"),
+            "&lt;b&gt;x&lt;/b&gt;&amp;&quot;&#39;"
+        );
+        assert_eq!(html_escape("plain@example.com"), "plain@example.com");
     }
 
     #[test]

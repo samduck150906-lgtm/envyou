@@ -236,6 +236,19 @@
     c.innerHTML = "";
     $("#vars-title").textContent = p ? t("variables") + " — " + p.name : t("variables");
 
+    // Free-tier variable counter (e.g. "8/10") on the panel head. Update it
+    // BEFORE the early returns below, so switching to an empty project (or no
+    // project) doesn't leave the previous project's count showing.
+    const vc = $("#vars-count");
+    if (vc) {
+      if (!p || state.data.license.isPro) {
+        vc.textContent = "";
+      } else {
+        const atCap = p.variables.length >= FREE_MAX_VARS;
+        vc.textContent = `${p.variables.length}/${FREE_MAX_VARS}` + (atCap ? " 🔒" : "");
+      }
+    }
+
     if (!p) {
       c.appendChild(el("p", { class: "empty-hint", text: t("select_project") }));
       return;
@@ -243,13 +256,6 @@
     if (!p.variables.length) {
       c.appendChild(el("p", { class: "empty-hint", text: t("no_vars") }));
       return;
-    }
-
-    // Free-tier variable counter (e.g. "8/10") on the panel head.
-    const vc = $("#vars-count");
-    if (vc) {
-      const atCap = p.variables.length >= FREE_MAX_VARS;
-      vc.textContent = state.data.license.isPro ? "" : `${p.variables.length}/${FREE_MAX_VARS}` + (atCap ? " 🔒" : "");
     }
 
     const maskGlobal = state.data.settings.maskSensitiveData && !state.revealAll;
@@ -374,27 +380,36 @@
       renderActions(true);
     }
 
+    // Guard against a double-click starting two concurrent import loops over the
+    // same preview (which could miscount results near the free-tier cap).
+    let importInProgress = false;
     async function doImport() {
-      let added = 0, updated = 0, skipped = 0, blocked = 0;
-      for (let i = 0; i < parsed.entries.length; i++) {
-        const entry = parsed.entries[i];
-        const c = choices.get(i) || { action: "add" };
-        if (c.action === "skip") { skipped++; continue; }
-        const proj = selectedProject();
-        if (!proj) break;
-        let key = entry.key;
-        if (c.action === "rename") {
-          if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(c.newKey || "")) { skipped++; continue; }
-          key = c.newKey;
+      if (importInProgress) return;
+      importInProgress = true;
+      try {
+        let added = 0, updated = 0, skipped = 0, blocked = 0;
+        for (let i = 0; i < parsed.entries.length; i++) {
+          const entry = parsed.entries[i];
+          const c = choices.get(i) || { action: "add" };
+          if (c.action === "skip") { skipped++; continue; }
+          const proj = selectedProject();
+          if (!proj) break;
+          let key = entry.key;
+          if (c.action === "rename") {
+            if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(c.newKey || "")) { skipped++; continue; }
+            key = c.newKey;
+          }
+          const exists = proj.variables.some((v) => v.key === key);
+          if (!exists && !canAddVariable(proj)) { blocked++; continue; }
+          const ok = await run(window.api.upsertVariable(proj.id, key, entry.value, null, looksSensitiveKey(key)));
+          if (ok) exists ? updated++ : added++;
         }
-        const exists = proj.variables.some((v) => v.key === key);
-        if (!exists && !canAddVariable(proj)) { blocked++; continue; }
-        const ok = await run(window.api.upsertVariable(proj.id, key, entry.value, null, looksSensitiveKey(key)));
-        if (ok) exists ? updated++ : added++;
+        closeModal();
+        status(`Imported ${added} new, updated ${updated}` + (skipped ? `, skipped ${skipped}` : "") + (blocked ? `, ${blocked} blocked by free cap` : ""));
+        if (blocked > 0) proLockedModal("locked_vars");
+      } finally {
+        importInProgress = false;
       }
-      closeModal();
-      status(`Imported ${added} new, updated ${updated}` + (skipped ? `, skipped ${skipped}` : "") + (blocked ? `, ${blocked} blocked by free cap` : ""));
-      if (blocked > 0) proLockedModal("locked_vars");
     }
 
     function renderActions(hasPreview) {
@@ -588,7 +603,10 @@
     selB.value = (projects.find((p) => p.id !== selA.value) || projects[1]).id;
     let reveal = false;
     const result = el("div", { style: "max-height:230px;overflow:auto;margin-top:6px" });
-    const proj = (id) => projects.find((p) => p.id === id);
+    // Resolve against LIVE state, not the `projects` array captured when the
+    // modal opened: a cross-project copy replaces `state.data` wholesale, so a
+    // stale closure would keep rendering pre-copy contents.
+    const proj = (id) => (state.data.projects || []).find((p) => p.id === id);
     const shownVal = (val, key) => (reveal ? val : looksSensitiveKey(key) ? "••••" : val);
 
     function renderDiff() {
@@ -1401,7 +1419,12 @@
   }
 
   // ---- Wire up --------------------------------------------------------------
-  async function init() {
+  // One-time guard for static listener wiring. `init()` can run more than once
+  // (the vault-status Retry button calls it again); without this, every retry
+  // would stack another copy of each click/keydown handler and fire twice.
+  let staticListenersWired = false;
+
+  function wireStaticListeners() {
     // Language selector (core UI i18n).
     const langSel = $("#lang-select");
     let savedLang = null;
@@ -1479,6 +1502,14 @@
         });
       }
     } catch (_) {}
+  }
+
+  async function init() {
+    // Wire the static listeners exactly once, even across Retry re-runs.
+    if (!staticListenersWired) {
+      staticListenersWired = true;
+      wireStaticListeners();
+    }
 
     // Gate on the vault lock state before loading any data. If the check
     // itself fails, fail CLOSED (show a retry screen) rather than assuming

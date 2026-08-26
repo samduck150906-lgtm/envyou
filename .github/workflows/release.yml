@@ -1,22 +1,94 @@
 name: Release
 
-# Push a tag like v0.1.0 to build signed desktop bundles for macOS, Windows and
-# Linux and attach them to a (draft) GitHub Release.
+# Desktop installers (macOS / Windows / Linux).
+#
+# Two modes, deliberately impossible to confuse:
+#
+#   production  — a tag push (`v*`). Preflight requires every signing secret to
+#                 be present; missing any of them FAILS the run before anything
+#                 is built. Only then are installers built and attached to a
+#                 draft GitHub Release.
+#   rc          — `workflow_dispatch`. Builds unsigned installers for QA. Every
+#                 file is renamed with an `UNSIGNED-` prefix, uploaded as a
+#                 workflow artifact, and **no GitHub Release is created**.
+#
+# Until Apple and Windows code-signing certificates exist, a tag push is
+# EXPECTED to fail at preflight. That is the intended state: production release
+# is BLOCKED, RC builds are allowed. Do not "fix" it with a self-signed
+# certificate, and do not add a path that publishes unsigned installers.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
     inputs:
-      version:
-        description: "Tag to create + release (e.g. v0.1.1)"
-        required: true
-        default: "v0.1.1"
+      mode:
+        description: "Only 'rc' can be dispatched. Production releases come from a tag push."
+        type: choice
+        options: ["rc"]
+        default: "rc"
 
 permissions:
   contents: write # tauri-action needs this to create the release
 
 jobs:
+  # ---------------------------------------------------------------------------
+  # Gate. Nothing builds until this passes.
+  # ---------------------------------------------------------------------------
+  preflight:
+    name: preflight (${{ startsWith(github.ref, 'refs/tags/') && 'production' || 'rc' }})
+    runs-on: ubuntu-latest
+    outputs:
+      mode: ${{ steps.mode.outputs.mode }}
+      version: ${{ steps.check.outputs.version }}
+      apple_signing: ${{ steps.check.outputs.apple_signing }}
+      windows_signing: ${{ steps.check.outputs.windows_signing }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine mode
+        id: mode
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            echo "mode=production" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=rc" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Preflight (fails a production release that cannot be signed)
+        id: check
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: bash scripts/release-preflight.sh --mode "${{ steps.mode.outputs.mode }}" --platform all
+
+      - name: Summarize
+        shell: bash
+        run: |
+          {
+            echo "### Release preflight"
+            echo
+            echo "- mode: \`${{ steps.mode.outputs.mode }}\`"
+            echo "- version: \`${{ steps.check.outputs.version }}\`"
+            echo "- macOS signing: \`${{ steps.check.outputs.apple_signing }}\`"
+            echo "- Windows signing: \`${{ steps.check.outputs.windows_signing }}\`"
+            if [ "${{ steps.mode.outputs.mode }}" != "production" ]; then
+              echo
+              echo "> **UNSIGNED BUILD — NOT FOR PUBLIC DISTRIBUTION — FOR QA ONLY**"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # Production: signed installers attached to a draft Release.
+  # ---------------------------------------------------------------------------
   release:
+    needs: preflight
+    if: needs.preflight.outputs.mode == 'production'
     strategy:
       fail-fast: false
       matrix:
@@ -25,9 +97,8 @@ jobs:
             args: ""
           - platform: windows-latest
             args: ""
-          # Windows builds are currently UNSIGNED (SmartScreen "Run anyway").
-          # macOS is intentionally not built yet — "coming soon". Both get proper
-          # code signing later (SignPath/SSL.com for Windows, Apple for macOS).
+          - platform: macos-latest
+            args: ""
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
@@ -54,10 +125,122 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # macOS signing + notarization. Preflight guarantees these are set in
+          # production, so tauri-action signs rather than silently skipping.
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         with:
-          tagName: ${{ github.event.inputs.version || github.ref_name }}
-          releaseName: "envyou ${{ github.event.inputs.version || github.ref_name }}"
+          tagName: ${{ github.ref_name }}
+          releaseName: "envyou ${{ github.ref_name }}"
           releaseBody: "Download the installer for your OS below. See the README for install and Claude Desktop / MCP setup."
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
+
+  # ---------------------------------------------------------------------------
+  # RC: unsigned installers for manual QA. No Release is created.
+  # ---------------------------------------------------------------------------
+  rc:
+    needs: preflight
+    if: needs.preflight.outputs.mode == 'rc'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: ubuntu-22.04
+            os: linux
+          - platform: windows-latest
+            os: windows
+          - platform: macos-latest
+            os: macos
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Install Linux dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            build-essential \
+            file
+
+      # No tagName/releaseName: tauri-action builds the bundles and does not
+      # create or touch a GitHub Release.
+      - name: Build installers (unsigned)
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # Make it impossible to mistake these for shipping installers by looking
+      # at a filename. Prefixing (rather than inserting before the extension)
+      # keeps the installer extension intact so the file still opens normally.
+      - name: Mark bundles UNSIGNED
+        shell: bash
+        run: |
+          set -euo pipefail
+          # envyou is a cargo workspace, so the shared target dir is at the repo
+          # root; older layouts put it under src-tauri/. Search both rather than
+          # assuming — an empty search here must fail the job, not pass quietly.
+          bundle_dirs=()
+          for d in target/release/bundle src-tauri/target/release/bundle; do
+            [ -d "$d" ] && bundle_dirs+=("$d")
+          done
+          if [ "${#bundle_dirs[@]}" -eq 0 ]; then
+            echo "::error::no bundle directory produced (looked in target/ and src-tauri/target/)"
+            exit 1
+          fi
+          mkdir -p rc-dist
+          found=0
+          while IFS= read -r -d '' f; do
+            base="$(basename "$f")"
+            case "$base" in
+              UNSIGNED-*) target="$base" ;;
+              *) target="UNSIGNED-$base" ;;
+            esac
+            cp "$f" "rc-dist/$target"
+            found=$((found + 1))
+          done < <(find "${bundle_dirs[@]}" -type f \
+                     \( -name '*.msi' -o -name '*.exe' -o -name '*.dmg' \
+                        -o -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' \) -print0)
+          if [ "$found" -eq 0 ]; then
+            echo "::error::no installer artifacts found under ${bundle_dirs[*]}"
+            exit 1
+          fi
+          printf 'UNSIGNED BUILD\nNOT FOR PUBLIC DISTRIBUTION\nFOR QA ONLY\n\nversion: %s\ncommit:  %s\n' \
+            "${{ needs.preflight.outputs.version }}" "$GITHUB_SHA" > rc-dist/READ-ME-FIRST.txt
+          ls -l rc-dist
+
+      - name: Report
+        shell: bash
+        run: |
+          {
+            echo "### RC installers — ${{ matrix.os }}"
+            echo
+            echo "> **UNSIGNED BUILD**"
+            echo "> **NOT FOR PUBLIC DISTRIBUTION**"
+            echo "> **FOR QA ONLY**"
+            echo
+            echo "Version \`${{ needs.preflight.outputs.version }}\`, commit \`${GITHUB_SHA}\`."
+            echo "These installers are not code-signed: Windows SmartScreen will warn and"
+            echo "macOS Gatekeeper will block them. That is expected for a QA build."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: envyou-${{ needs.preflight.outputs.version }}-rc-UNSIGNED-${{ matrix.os }}
+          path: rc-dist/

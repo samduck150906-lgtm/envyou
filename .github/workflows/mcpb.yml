@@ -1,21 +1,73 @@
 name: Build .mcpb
 
-# Build the envyou MCP server as a Claude Desktop extension (.mcpb) for macOS and
-# Windows. On a tag push the artifacts are attached to the GitHub Release.
+# Build the envyou MCP server as a Claude Desktop extension (.mcpb).
 #
-# Code signing / notarization run only when the matching repository secrets are
-# set (see packaging/mcpb/README.md); without them the build still produces an
-# UNSIGNED .mcpb so the pipeline is exercised end-to-end.
+# Two modes, and they can never be confused for each other:
+#
+#   production  — a tag push (`v*`). Every signing secret must be present or the
+#                 run FAILS before a single artifact is built. Artifacts are
+#                 signed, verified, and attached to the GitHub Release.
+#   rc          — `workflow_dispatch`. Signing is optional; whatever is not
+#                 signed is named `…-UNSIGNED.mcpb`, is never attached to a
+#                 release, and the job summary says so in as many words.
+#
+# This used to fail OPEN: with no secrets configured, a tag push skipped the
+# signing steps, packed an UNSIGNED bundle under the normal filename, attached
+# it to the Release and reported success. Do not reintroduce a code path where
+# "the release is green" fails to mean "the artifacts are signed".
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "Only 'rc' can be dispatched. Production releases come from a tag push."
+        type: choice
+        options: ["rc"]
+        default: "rc"
 
 permissions:
   contents: write
 
 jobs:
+  # ---------------------------------------------------------------------------
+  # Gate. Nothing builds until this passes.
+  # ---------------------------------------------------------------------------
+  preflight:
+    name: preflight (${{ startsWith(github.ref, 'refs/tags/') && 'production' || 'rc' }})
+    runs-on: ubuntu-latest
+    outputs:
+      mode: ${{ steps.mode.outputs.mode }}
+      version: ${{ steps.check.outputs.version }}
+      apple_signing: ${{ steps.check.outputs.apple_signing }}
+      windows_signing: ${{ steps.check.outputs.windows_signing }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine mode
+        id: mode
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            echo "mode=production" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=rc" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Preflight (fails a production release that cannot be signed)
+        id: check
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: bash scripts/release-preflight.sh --mode "${{ steps.mode.outputs.mode }}" --platform all
+
   mcpb:
+    needs: preflight
     strategy:
       fail-fast: false
       matrix:
@@ -28,16 +80,16 @@ jobs:
             bin: target/release/envyou.exe
     runs-on: ${{ matrix.runner }}
     env:
-      # macOS signing / notarization (empty when the secret is unset → step skips)
       APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
       APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
       APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
       APPLE_ID: ${{ secrets.APPLE_ID }}
       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
       APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
-      # Windows signing
       WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
       WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+      MODE: ${{ needs.preflight.outputs.mode }}
+      VERSION: ${{ needs.preflight.outputs.version }}
     steps:
       - uses: actions/checkout@v4
 
@@ -51,6 +103,34 @@ jobs:
         with:
           node-version: 20
 
+      # Whether THIS platform can be signed, decided once and reused. A
+      # production run cannot reach here with `signed=false` (preflight would
+      # have failed), but the guard below re-checks rather than assuming.
+      - name: Resolve signing state for this platform
+        id: sign
+        shell: bash
+        run: |
+          if [ "${{ matrix.os }}" = "darwin" ]; then
+            state='${{ needs.preflight.outputs.apple_signing }}'
+          else
+            state='${{ needs.preflight.outputs.windows_signing }}'
+          fi
+          if [ "$state" = "configured" ]; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "name=envyou-${{ matrix.os }}-${VERSION}" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "name=envyou-${{ matrix.os }}-${VERSION}-UNSIGNED" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Refuse to build an unsigned production artifact
+        if: env.MODE == 'production' && steps.sign.outputs.signed != 'true'
+        shell: bash
+        run: |
+          echo "::error::Production release for ${{ matrix.os }} has no signing configuration."
+          echo "Signing secrets are missing. A production release must not ship unsigned artifacts."
+          exit 1
+
       - name: Install mcpb CLI
         # Preferred packer/validator; the build script falls back to zip if this
         # is unavailable, so a failure here must not fail the job.
@@ -62,7 +142,7 @@ jobs:
 
       # ---- macOS: sign + notarize the binary BEFORE bundling ----
       - name: macOS — import signing certificate
-        if: matrix.os == 'darwin' && env.APPLE_CERTIFICATE_P12_BASE64 != ''
+        if: matrix.os == 'darwin' && steps.sign.outputs.signed == 'true'
         run: |
           echo "$APPLE_CERTIFICATE_P12_BASE64" | base64 --decode > cert.p12
           security create-keychain -p actions build.keychain
@@ -70,9 +150,10 @@ jobs:
           security unlock-keychain -p actions build.keychain
           security import cert.p12 -k build.keychain -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple: -s -k actions build.keychain
+          rm -f cert.p12
 
       - name: macOS — codesign + notarize binary
-        if: matrix.os == 'darwin' && env.APPLE_SIGNING_IDENTITY != ''
+        if: matrix.os == 'darwin' && steps.sign.outputs.signed == 'true'
         run: |
           codesign --force --options runtime --timestamp \
             --sign "$APPLE_SIGNING_IDENTITY" "${{ matrix.bin }}"
@@ -80,10 +161,17 @@ jobs:
           xcrun notarytool submit notarize.zip \
             --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" \
             --password "$APPLE_APP_PASSWORD" --wait
+          rm -f notarize.zip
+
+      # Prove the signature landed. `codesign` exiting 0 is not the same as the
+      # binary actually carrying a valid signature.
+      - name: macOS — verify signature
+        if: matrix.os == 'darwin' && steps.sign.outputs.signed == 'true'
+        run: codesign --verify --strict --verbose=2 "${{ matrix.bin }}"
 
       # ---- Windows: sign the binary ----
       - name: Windows — sign binary
-        if: matrix.os == 'win32' && env.WINDOWS_CERT_PFX_BASE64 != ''
+        if: matrix.os == 'win32' && steps.sign.outputs.signed == 'true'
         shell: pwsh
         run: |
           [IO.File]::WriteAllBytes("cert.pfx", [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
@@ -91,22 +179,55 @@ jobs:
             Sort-Object FullName | Select-Object -Last 1
           & $signtool.FullName sign /f cert.pfx /p $env:WINDOWS_CERT_PASSWORD `
             /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 "${{ matrix.bin }}"
+          if ($LASTEXITCODE -ne 0) { throw "signtool sign failed" }
+          & $signtool.FullName verify /pa "${{ matrix.bin }}"
+          if ($LASTEXITCODE -ne 0) { throw "signtool verify failed" }
+          Remove-Item cert.pfx -Force
 
       - name: Pack .mcpb
         shell: bash
-        run: bash scripts/build-mcpb.sh --binary "${{ matrix.bin }}" --os "${{ matrix.os }}" --out dist
+        run: |
+          bash scripts/build-mcpb.sh \
+            --binary "${{ matrix.bin }}" \
+            --os "${{ matrix.os }}" \
+            --name "${{ steps.sign.outputs.name }}" \
+            --out dist
+
+      - name: Report what was built
+        shell: bash
+        run: |
+          {
+            echo "### .mcpb — ${{ matrix.os }}"
+            echo
+            echo "| field | value |"
+            echo "| --- | --- |"
+            echo "| mode | \`${MODE}\` |"
+            echo "| version | \`${VERSION}\` |"
+            echo "| signed | \`${{ steps.sign.outputs.signed }}\` |"
+            echo "| artifact | \`${{ steps.sign.outputs.name }}.mcpb\` |"
+            echo
+            if [ "${{ steps.sign.outputs.signed }}" != "true" ]; then
+              echo "> **UNSIGNED BUILD**"
+              echo "> **NOT FOR PUBLIC DISTRIBUTION**"
+              echo "> **FOR QA ONLY**"
+              echo ">"
+              echo "> This bundle is not code-signed. Do not publish it, and do not"
+              echo "> hand it to anyone who is not knowingly testing a release candidate."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: envyou-${{ matrix.os }}-mcpb
+          name: ${{ steps.sign.outputs.name }}-mcpb
           path: |
-            dist/envyou-${{ matrix.os }}.mcpb
-            dist/envyou-${{ matrix.os }}.mcpb.sha256
+            dist/${{ steps.sign.outputs.name }}.mcpb
+            dist/${{ steps.sign.outputs.name }}.mcpb.sha256
 
+      # Only signed artifacts, and only from a tag, ever reach a Release.
       - name: Attach to release
-        if: startsWith(github.ref, 'refs/tags/')
+        if: env.MODE == 'production' && steps.sign.outputs.signed == 'true'
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/envyou-${{ matrix.os }}.mcpb
-            dist/envyou-${{ matrix.os }}.mcpb.sha256
+            dist/${{ steps.sign.outputs.name }}.mcpb
+            dist/${{ steps.sign.outputs.name }}.mcpb.sha256

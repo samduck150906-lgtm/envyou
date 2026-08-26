@@ -39,6 +39,14 @@ pub struct Store {
     key: KeySource,
 }
 
+/// An acquired cross-process advisory lock on a [`Store`]'s file. Hold it for
+/// the whole load-modify-save cycle; the OS releases the lock when this guard is
+/// dropped (the underlying lock file is closed).
+#[must_use = "the lock is released as soon as the guard is dropped"]
+pub struct StoreLock {
+    _file: fs::File,
+}
+
 impl Store {
     /// Construct a device-bound store from an explicit key (used in tests and
     /// by [`Store::open_default`]).
@@ -60,11 +68,29 @@ impl Store {
 
     /// Open the store at the default OS application-data location, deriving the
     /// master key from machine-specific material (device-bound, no password).
+    ///
+    /// If an existing device vault was sealed under a now-deprioritized source
+    /// (e.g. the hostname, before [`machine_id`] preferred the persisted device
+    /// secret), it is transparently re-keyed rather than reported as corrupt.
     pub fn open_default() -> Result<Self> {
         let dir = default_data_dir()?;
         fs::create_dir_all(&dir)?;
-        let key = MasterKey::derive(machine_id().as_bytes());
-        Ok(Self::new(dir.join(STATE_FILE), key))
+        let path = dir.join(STATE_FILE);
+        let preferred = MasterKey::derive(machine_id().as_bytes());
+
+        // Legacy key-derivation sources an earlier build may have sealed under,
+        // in the order they used to be preferred, so an existing vault can be
+        // re-keyed without data loss.
+        let mut legacy: Vec<MasterKey> = Vec::new();
+        if let Ok(h) = std::env::var("HOSTNAME").or_else(|_| std::env::var("COMPUTERNAME")) {
+            let h = h.trim();
+            if !h.is_empty() {
+                legacy.push(MasterKey::derive(h.as_bytes()));
+            }
+        }
+        legacy.push(MasterKey::derive(FALLBACK_MACHINE_ID.as_bytes()));
+
+        Ok(open_device_self_healing(path, preferred, legacy))
     }
 
     /// Open the default-location store unlocked with a user master password.
@@ -78,6 +104,31 @@ impl Store {
         &self.path
     }
 
+    /// Acquire an exclusive, cross-process advisory lock tied to this store's
+    /// file, returning a guard that releases it on drop.
+    ///
+    /// The GUI process and a separate `envyou --mcp` process both do
+    /// load-modify-save on the same `enc_state.json`; without a shared lock their
+    /// cycles interleave and one silently overwrites the other's change (and, in
+    /// the worst case, a device-keyed save lands over a just-migrated password
+    /// vault). Callers hold this guard across the whole `load` … mutate … `save`
+    /// so cooperating envyou processes serialize on the same file. The lock is a
+    /// separate sibling `.lock` file, so it never touches the vault contents.
+    pub fn lock(&self) -> Result<StoreLock> {
+        use fs2::FileExt;
+        let lock_path = self.path.with_extension("lock");
+        if let Some(parent) = lock_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false) // a zero-byte lock sentinel; never truncate it
+            .open(&lock_path)?;
+        file.lock_exclusive()?;
+        Ok(StoreLock { _file: file })
+    }
+
     /// Whether the on-disk vault at this path is password-protected (v2). Useful
     /// for the UI to decide between a "set password" and an "unlock" screen.
     pub fn is_locked_with_password(&self) -> Result<bool> {
@@ -88,13 +139,21 @@ impl Store {
         crypto::is_password_protected(&envelope)
     }
 
-    /// Load and decrypt state, returning [`EnvYouLocalState::default`] if the
+    /// Load and decrypt state, returning [`EnvYouLocalState::default`] only if the
     /// file does not yet exist.
+    ///
+    /// A read error other than "not found" (permissions, an unavailable mount) is
+    /// propagated rather than swallowed: treating a present-but-unreadable vault
+    /// as an empty one would let the next `save()` overwrite the real, intact
+    /// vault with near-empty state.
     pub fn load(&self) -> Result<EnvYouLocalState> {
-        if !self.path.exists() {
-            return Ok(EnvYouLocalState::default());
-        }
-        let envelope = fs::read_to_string(&self.path)?;
+        let envelope = match fs::read_to_string(&self.path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(EnvYouLocalState::default());
+            }
+            Err(e) => return Err(e.into()),
+        };
         let plaintext = match &self.key {
             KeySource::Device(key) => {
                 if crypto::is_password_protected(&envelope)? {
@@ -112,6 +171,21 @@ impl Store {
 
     /// Encrypt and atomically persist state.
     pub fn save(&self, state: &EnvYouLocalState) -> Result<()> {
+        // A device-keyed Store must never overwrite a password-protected (v2)
+        // vault: a still-running `--mcp` process (opened with the device key)
+        // writing over a vault the GUI just migrated to a master password would
+        // silently strip the password protection. Refuse that downgrade. (This
+        // is race-free when the caller holds `Store::lock` across load→save.)
+        if matches!(self.key, KeySource::Device(_)) {
+            if let Ok(existing) = fs::read_to_string(&self.path) {
+                if crypto::is_password_protected(&existing).unwrap_or(false) {
+                    return Err(Error::Crypto(
+                        "refusing to overwrite a password-protected vault with a device-bound save"
+                            .into(),
+                    ));
+                }
+            }
+        }
         let plaintext = serde_json::to_vec(state)?;
         let envelope = match &self.key {
             KeySource::Device(key) => crypto::encrypt(key, &plaintext)?,
@@ -132,8 +206,25 @@ impl Store {
         let tmp =
             self.path
                 .with_extension(format!("json.tmp.{}.{}", std::process::id(), nonce_hex));
-        fs::write(&tmp, envelope.as_bytes())?;
+        // Fully flush the temp file's contents to disk (`sync_all`) *before* the
+        // rename, so a crash/power-loss right after the rename can't leave an
+        // empty or truncated `enc_state.json` — the only copy of the vault.
+        {
+            use std::io::Write as _;
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(envelope.as_bytes())?;
+            f.sync_all()?;
+        }
         fs::rename(&tmp, &self.path)?;
+        // Make the rename itself durable by fsync'ing the containing directory.
+        // Best-effort and unix-only (directory fsync isn't portable to Windows);
+        // the atomic rename already prevents a torn file everywhere.
+        #[cfg(unix)]
+        if let Some(parent) = self.path.parent() {
+            if let Ok(dir) = fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
         Ok(())
     }
 
@@ -201,16 +292,25 @@ pub fn default_data_dir() -> Result<PathBuf> {
         .ok_or_else(|| Error::Config("could not resolve OS data directory".into()))
 }
 
+/// The hard-coded material used only when no per-machine source and no writable
+/// data directory are available (a truly locked-down / read-only environment).
+const FALLBACK_MACHINE_ID: &str = "envyou-default-machine";
+
 /// Best-effort stable machine identifier used as key-derivation material.
 ///
-/// Tries the platform machine id, then the hostname, then a **persisted random
-/// device secret** generated once and stored in the app data directory. The
-/// previous implementation fell back to a hard-coded constant, which produced a
-/// fully predictable (and therefore useless) encryption key on locked-down
-/// systems; the random device secret keeps the file bound to *this* install
-/// without that weakness.
+/// Order of preference:
+/// 1. the platform machine id (`/etc/machine-id`, dbus) — genuinely stable;
+/// 2. a **persisted random device secret** generated once per install;
+/// 3. the `HOSTNAME`/`COMPUTERNAME` env var — last resort only.
+///
+/// The hostname used to sit *above* the persisted secret. That was a footgun:
+/// `COMPUTERNAME` is always set on Windows, so the vault key was derived from
+/// the (public, mutable) computer name — guessable, and renaming the PC silently
+/// changed the key and locked the vault out of its own file. The same happened
+/// on containers whose `HOSTNAME` churns. Preferring the persisted random secret
+/// keeps the file bound to *this install* without depending on a mutable name.
 pub fn machine_id() -> String {
-    // Linux / many Unixes
+    // 1. Stable OS machine id (Linux / many Unixes).
     for p in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
         if let Ok(s) = fs::read_to_string(p) {
             let t = s.trim();
@@ -219,16 +319,50 @@ pub fn machine_id() -> String {
             }
         }
     }
-    // Hostname, if the environment exposes one.
+    // 2. Persisted random device secret — preferred over the mutable hostname.
+    if let Some(secret) = persisted_device_secret() {
+        return secret;
+    }
+    // 3. Last resort: the hostname, if the data dir couldn't be written to.
     if let Ok(h) = std::env::var("HOSTNAME").or_else(|_| std::env::var("COMPUTERNAME")) {
         if !h.trim().is_empty() {
-            return h;
+            return h.trim().to_string();
         }
     }
-    // Last resort: a random secret persisted once per install. Only if even that
-    // cannot be written do we use a constant (a truly locked-down/read-only
-    // environment) — and that case is unavoidable without a user password.
-    persisted_device_secret().unwrap_or_else(|| "envyou-default-machine".to_string())
+    FALLBACK_MACHINE_ID.to_string()
+}
+
+/// Open a device-bound store at `path`, deriving the key from `preferred`; if an
+/// existing (non-password) vault won't decrypt with it, try each `legacy` key
+/// (older key-derivation sources) and, on success, re-seal under `preferred` so
+/// future launches are stable. This lets a build that reordered [`machine_id`]
+/// transparently re-key a vault an earlier build sealed under, e.g., the
+/// hostname — instead of reporting it as corrupt.
+///
+/// Password-protected and not-yet-created vaults are left untouched for the
+/// normal load path to handle.
+fn open_device_self_healing(path: PathBuf, preferred: MasterKey, legacy: Vec<MasterKey>) -> Store {
+    let store = Store::new(path.clone(), preferred);
+    let is_device_vault = match fs::read_to_string(&path) {
+        Ok(env) => matches!(crypto::is_password_protected(&env), Ok(false)),
+        Err(_) => false, // missing or unreadable — nothing to heal here
+    };
+    if !is_device_vault || store.load().is_ok() {
+        return store;
+    }
+    for key in legacy {
+        let legacy_store = Store::new(path.clone(), key);
+        if let Ok(state) = legacy_store.load() {
+            // Re-seal under the preferred key. If that write fails (e.g. a
+            // read-only dir), keep operating under the working legacy key for
+            // this session rather than returning a store that can't decrypt.
+            if store.save(&state).is_ok() {
+                return store;
+            }
+            return legacy_store;
+        }
+    }
+    store
 }
 
 /// Read (or lazily create) a random 32-byte device secret stored as hex in the
@@ -327,6 +461,271 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path().join(STATE_FILE), MasterKey::derive(b"k"));
         assert_eq!(store.load().unwrap(), EnvYouLocalState::default());
+    }
+
+    #[test]
+    fn load_propagates_read_errors_other_than_not_found() {
+        // A path that exists but is a *directory* is present-yet-unreadable as a
+        // file; `load()` must surface an error, not silently return an empty
+        // vault (which a later save could then use to clobber the real file).
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().to_path_buf(), MasterKey::derive(b"k"));
+        assert!(
+            store.load().is_err(),
+            "reading a directory-as-file must error, not yield default state"
+        );
+    }
+
+    #[test]
+    fn self_healing_open_rekeys_legacy_device_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(STATE_FILE);
+
+        // A vault sealed by an older build under the (legacy) hostname key.
+        let legacy_key = MasterKey::derive(b"old-hostname");
+        let legacy = Store::new(&path, legacy_key);
+        let mut state = EnvYouLocalState::default();
+        state.settings.global_hotkey = "Ctrl+Alt+Z".into();
+        legacy.save(&state).unwrap();
+
+        // The now-preferred key can't open it yet.
+        let preferred_material = b"persisted-device-secret";
+        assert!(Store::new(&path, MasterKey::derive(preferred_material))
+            .load()
+            .is_err());
+
+        // Self-healing open reads it via the legacy key and re-seals it.
+        let healed = open_device_self_healing(
+            path.clone(),
+            MasterKey::derive(preferred_material),
+            vec![MasterKey::derive(b"old-hostname")],
+        );
+        assert_eq!(healed.load().unwrap().settings.global_hotkey, "Ctrl+Alt+Z");
+
+        // A fresh store using only the preferred key now opens it — it was re-keyed.
+        let reopened = Store::new(&path, MasterKey::derive(preferred_material))
+            .load()
+            .unwrap();
+        assert_eq!(reopened.settings.global_hotkey, "Ctrl+Alt+Z");
+    }
+
+    #[test]
+    fn lock_serializes_read_modify_write_across_handles() {
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let path = Arc::new(dir.path().join(STATE_FILE));
+
+        // Seed a project with a counter variable "N" = 0.
+        let seed = Store::new(path.as_ref().clone(), MasterKey::derive(b"k"));
+        let mut st = EnvYouLocalState::default();
+        let mut p = ProjectItem::new("p", "#000080", "now");
+        let pid = p.id.clone();
+        p.variables.push(EnvVariable {
+            key: "N".into(),
+            value: "0".into(),
+            comment: None,
+            is_masked: false,
+        });
+        st.projects.push(p);
+        seed.save(&st).unwrap();
+
+        // Two independent Store handles (as two processes would have) each do
+        // lock → load → increment → save. With the lock, every increment is
+        // atomic across handles, so the total is exactly iters*2; without it,
+        // interleaved load-modify-save cycles would lose updates.
+        let iters: i64 = 40;
+        let spawn = |path: Arc<std::path::PathBuf>, pid: String| {
+            std::thread::spawn(move || {
+                let store = Store::new(path.as_ref().clone(), MasterKey::derive(b"k"));
+                for _ in 0..iters {
+                    let _lock = store.lock().unwrap();
+                    let mut s = store.load().unwrap();
+                    let v = s
+                        .project_mut(&pid)
+                        .unwrap()
+                        .variables
+                        .iter_mut()
+                        .find(|v| v.key == "N")
+                        .unwrap();
+                    let n: i64 = v.value.parse().unwrap();
+                    v.value = (n + 1).to_string();
+                    store.save(&s).unwrap();
+                }
+            })
+        };
+        let t1 = spawn(Arc::clone(&path), pid.clone());
+        let t2 = spawn(Arc::clone(&path), pid.clone());
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        let n: i64 = seed
+            .load()
+            .unwrap()
+            .project(&pid)
+            .unwrap()
+            .variables
+            .iter()
+            .find(|v| v.key == "N")
+            .unwrap()
+            .value
+            .parse()
+            .unwrap();
+        assert_eq!(
+            n,
+            iters * 2,
+            "lock must serialize read-modify-write across handles"
+        );
+    }
+
+    #[test]
+    fn concurrent_writes_to_different_keys_both_survive() {
+        use std::sync::Arc;
+        // The realistic GUI-vs-`--mcp` collision: two processes each add their
+        // own variable at the same moment. A lost update here is silent — the
+        // user just never sees the key they saved — so pin it.
+        let dir = tempfile::tempdir().unwrap();
+        let path = Arc::new(dir.path().join(STATE_FILE));
+
+        let seed = Store::new(path.as_ref().clone(), MasterKey::derive(b"k"));
+        let mut st = EnvYouLocalState::default();
+        let p = ProjectItem::new("p", "#000080", "now");
+        let pid = p.id.clone();
+        st.projects.push(p);
+        seed.save(&st).unwrap();
+
+        let writer = |path: Arc<std::path::PathBuf>, pid: String, prefix: &'static str| {
+            std::thread::spawn(move || {
+                let store = Store::new(path.as_ref().clone(), MasterKey::derive(b"k"));
+                for i in 0..25 {
+                    let _lock = store.lock().unwrap();
+                    let mut s = store.load().unwrap();
+                    s.project_mut(&pid).unwrap().variables.push(EnvVariable {
+                        key: format!("{prefix}_{i}"),
+                        value: format!("v{i}"),
+                        comment: None,
+                        is_masked: false,
+                    });
+                    store.save(&s).unwrap();
+                }
+            })
+        };
+        let t1 = writer(Arc::clone(&path), pid.clone(), "GUI");
+        let t2 = writer(Arc::clone(&path), pid.clone(), "MCP");
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        let vars = seed
+            .load()
+            .unwrap()
+            .project(&pid)
+            .unwrap()
+            .variables
+            .clone();
+        for i in 0..25 {
+            assert!(
+                vars.iter().any(|v| v.key == format!("GUI_{i}")),
+                "lost GUI write GUI_{i}"
+            );
+            assert!(
+                vars.iter().any(|v| v.key == format!("MCP_{i}")),
+                "lost MCP write MCP_{i}"
+            );
+        }
+        assert_eq!(vars.len(), 50, "exactly both writers' keys, no duplicates");
+    }
+
+    #[test]
+    fn save_leaves_no_temp_file_behind() {
+        // `save` writes a temp sibling then renames. A temp file left in the
+        // data dir would accumulate plaintext-sized encrypted copies of the
+        // vault, so the rename must actually consume it.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(STATE_FILE);
+        let store = Store::new(path.clone(), MasterKey::derive(b"k"));
+        store.save(&EnvYouLocalState::default()).unwrap();
+        store.save(&EnvYouLocalState::default()).unwrap();
+
+        let strays: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains(".tmp."))
+            .collect();
+        assert!(strays.is_empty(), "temp files left behind: {strays:?}");
+        assert!(store.load().is_ok(), "vault must still decrypt");
+    }
+
+    #[test]
+    fn truncated_vault_is_an_error_not_an_empty_state() {
+        // A crash mid-write (or any corruption) must surface as an error. If it
+        // silently loaded as the default empty state, the next save would
+        // overwrite the user's real data with nothing.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(STATE_FILE);
+        let store = Store::new(path.clone(), MasterKey::derive(b"k"));
+
+        let mut st = EnvYouLocalState::default();
+        st.projects.push(ProjectItem::new("p", "#000080", "now"));
+        store.save(&st).unwrap();
+
+        let full = fs::read_to_string(&path).unwrap();
+        for corrupt in ["", "{", &full[..full.len() / 2]] {
+            fs::write(&path, corrupt).unwrap();
+            assert!(
+                store.load().is_err(),
+                "corrupt vault must not load as empty state (input len {})",
+                corrupt.len()
+            );
+        }
+    }
+
+    #[test]
+    fn device_save_refuses_to_clobber_password_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(STATE_FILE);
+
+        // A password (v2) vault exists on disk.
+        Store::with_password(&path, "pw")
+            .save(&EnvYouLocalState::default())
+            .unwrap();
+        let before = fs::read_to_string(&path).unwrap();
+
+        // A device-keyed save must refuse rather than strip the password.
+        let device = Store::new(&path, MasterKey::derive(b"device"));
+        assert!(device.save(&EnvYouLocalState::default()).is_err());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            before,
+            "password vault must be left intact"
+        );
+    }
+
+    #[test]
+    fn self_healing_open_leaves_password_vault_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(STATE_FILE);
+
+        // A password-protected (v2) vault.
+        let pw_store = Store::with_password(&path, "correct horse battery staple");
+        pw_store.save(&EnvYouLocalState::default()).unwrap();
+        let before = fs::read_to_string(&path).unwrap();
+
+        // Opening device-mode must not rewrite or damage it; the returned device
+        // store simply can't read it (caller handles the password path).
+        let healed = open_device_self_healing(
+            path.clone(),
+            MasterKey::derive(b"device-key"),
+            vec![MasterKey::derive(b"legacy")],
+        );
+        assert!(
+            healed.load().is_err(),
+            "device store can't read a password vault"
+        );
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            before,
+            "password vault must be left byte-for-byte untouched"
+        );
     }
 
     #[test]

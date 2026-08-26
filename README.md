@@ -285,11 +285,12 @@ dialog that can't be shown all deny the request. See
 [Where your data goes](#where-your-data-goes) for what a value you approve does
 next.
 
-> **Note (this build):** the MCP *master on/off* switch and the write/delete
-> opt-in toggles live in the [`McpAccess`](crates/envyou-core/src/core/model.rs)
-> settings and are enforced by the server, but the Settings **UI** to flip them
-> is still being built. Until it ships, reads/lists are enabled and AI writes are
-> off by default.
+> **Defaults:** MCP access is **off** on a fresh install — with the master switch
+> off envyou advertises no tools at all and refuses every call. Turn it on in
+> **Settings → AI Integrations**, where the same screen carries the write/delete
+> opt-ins, the approval timeout, the never-share list and the audit-log viewer.
+> Reads and name listing are on once you enable MCP; **writes and deletes stay
+> off until you opt in**.
 
 ---
 
@@ -360,18 +361,28 @@ closed and reject all activations by design.
 - [x] MCP hardening: scoped named reads, `list_variable_names`, capability policy
   (writes/deletes opt-in), fail-closed approval with timeout — all in
   `envyou-core` and unit-tested
-- [ ] **Settings → AI Integrations** UI: MCP master switch, write/delete toggles,
-  approval timeout, and one-click Claude Code (`claude mcp add`) setup
+- [x] **Settings → AI Integrations** UI: MCP master switch, write/delete toggles,
+  approval timeout, audit-log viewer, Claude Code link / Claude Desktop unlink
+- [x] `.mcpb` Desktop Extension: manifest, `scripts/build-mcpb.sh` packer, and a
+  `mcpb.yml` release workflow (signing/notarization wired, gated on secrets)
+- [x] **Never-share** variables — names an AI can never read, write or delete,
+  refused before the approval dialog is even shown
+- [x] Import/export (`.env`, `.env.local`, shell, JSON, Docker Compose, GitHub
+  Actions, `.env.example`) — see [Developer tools](#developer-tools)
+
+**Planned**
+
 - [ ] Approval **broker**: hand MCP approval requests to the running GUI over
   local IPC (robust cross-platform prompt when launched headless)
 - [ ] First-run **set-password / unlock** UI for the Argon2id vault
-- [x] `.mcpb` Desktop Extension: manifest, `scripts/build-mcpb.sh` packer, and a
-  `mcpb.yml` release workflow (signing/notarization wired, gated on secrets)
-- [x] AI Integrations settings UI (MCP master switch, write/delete toggles,
-  approval timeout, audit-log viewer) + Claude Code link / Claude Desktop unlink
-- [ ] Export/import (`.env`, JSON, shell), encrypted backups
-- [ ] Signed, notarized macOS/Windows release bundles (certificates pending)
-- [ ] Per-project MCP allow-list & "never share" variables
+- [ ] User-facing encrypted **backup / restore**. Today the vault is backed up
+  automatically before an AI-initiated delete; there is no manual backup or
+  restore command yet.
+- [ ] Signed, notarized macOS/Windows release bundles (certificates pending —
+  installers are currently **unsigned**)
+- [ ] **Per-project** MCP allow-list (never-share is global today)
+- [ ] In-project environments, project templates, Git-safety helper, CLI —
+  see [`docs/DEVELOPER_UX_ROADMAP.md`](docs/DEVELOPER_UX_ROADMAP.md)
 
 ---
 

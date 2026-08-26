@@ -7,7 +7,7 @@
 # .mcpb is a zip archive). Emits a SHA-256 checksum next to the artifact.
 #
 # Usage:
-#   scripts/build-mcpb.sh --binary <path-to-envyou> --os <darwin|win32> [--out <dir>]
+#   scripts/build-mcpb.sh --binary <path-to-envyou> --os <darwin|win32> [--out <dir>] [--name <basename>]
 #
 # Examples:
 #   scripts/build-mcpb.sh --binary target/release/envyou --os darwin
@@ -17,7 +17,10 @@
 # * The bundle is PER-PLATFORM: install the darwin build on macOS and the win32
 #   build on Windows (each contains only that platform's binary).
 # * Code signing / notarization must happen on the binary BEFORE packing — see
-#   packaging/mcpb/README.md. This script does not sign.
+#   packaging/mcpb/README.md. This script does not sign. Because it cannot tell
+#   a signed binary from an unsigned one, the CALLER owns the artifact name:
+#   release automation passes `--name envyou-<os>-<version>-UNSIGNED` for QA
+#   builds so an unsigned bundle can never be mistaken for a shipping one.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -26,12 +29,14 @@ MANIFEST_SRC="$REPO_ROOT/packaging/mcpb/manifest.json"
 BINARY=""
 OS=""
 OUT_DIR="$REPO_ROOT/dist"
+NAME=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --binary) BINARY="$2"; shift 2 ;;
     --os)     OS="$2"; shift 2 ;;
     --out)    OUT_DIR="$2"; shift 2 ;;
+    --name)   NAME="$2"; shift 2 ;;
     -h|--help) grep '^#' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -88,7 +93,8 @@ if [ -f "$REPO_ROOT/packaging/mcpb/icon.png" ]; then
 fi
 
 mkdir -p "$OUT_DIR"
-OUT_FILE="$OUT_DIR/envyou-$OS.mcpb"
+BASENAME="${NAME:-envyou-$OS}"
+OUT_FILE="$OUT_DIR/$BASENAME.mcpb"
 rm -f "$OUT_FILE"
 
 # 4) Pack. Prefer the official CLI (validates the manifest); fall back to zip.
@@ -105,9 +111,9 @@ fi
 
 # 5) Checksum.
 if command -v shasum >/dev/null 2>&1; then
-  ( cd "$OUT_DIR" && shasum -a 256 "envyou-$OS.mcpb" > "envyou-$OS.mcpb.sha256" )
+  ( cd "$OUT_DIR" && shasum -a 256 "$BASENAME.mcpb" > "$BASENAME.mcpb.sha256" )
 elif command -v sha256sum >/dev/null 2>&1; then
-  ( cd "$OUT_DIR" && sha256sum "envyou-$OS.mcpb" > "envyou-$OS.mcpb.sha256" )
+  ( cd "$OUT_DIR" && sha256sum "$BASENAME.mcpb" > "$BASENAME.mcpb.sha256" )
 fi
 
 echo "Built $OUT_FILE"
