@@ -33,6 +33,17 @@ jobs:
       - name: Test (core, issuer feature)
         run: cargo test -p envyou-core --features issuer
 
+  # A release builds from whatever these files say. If they disagree, the
+  # installer, the .mcpb manifest and the release notes describe different
+  # versions of the product — cheap to check, expensive to notice later.
+  version:
+    name: version consistency
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check declared versions agree
+        run: bash scripts/release-preflight.sh --version-only
+
   # The developer-tools logic (`src/js/devtools.js`) is dependency-free and
   # carries the shell-export injection regression tests, so it has to gate every
   # PR — a green CI that never ran them would let the injection fix rot.
