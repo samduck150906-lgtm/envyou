@@ -424,7 +424,8 @@ fn read_optional_config(path: &std::path::Path) -> CmdResult<Option<String>> {
 /// rename) so a crash mid-write can't truncate the user's Claude config.
 fn atomic_write_string(path: &std::path::Path, contents: &str) -> CmdResult<()> {
     let tmp = path.with_extension(format!("json.envyou.tmp.{}", std::process::id()));
-    std::fs::write(&tmp, contents).map_err(|e| format!("could not write {}: {e}", tmp.display()))?;
+    std::fs::write(&tmp, contents)
+        .map_err(|e| format!("could not write {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         format!("could not replace {}: {e}", path.display())

@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "envyou",
   "display_name": "envyou",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Local, encrypted env-var manager. Claude reads/writes only the variables you approve.",
   "long_description": "envyou keeps your `.env` secrets in a single AES-256-GCM encrypted file on your machine and exposes them to Claude over MCP. Reading a value or writing one pops a native approval dialog; a value you approve is sent to your AI provider to answer your request. Writes and deletes are off until you opt in. Listing projects and variable names never reveals values.",
   "author": {

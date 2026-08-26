@@ -113,6 +113,7 @@ fn load_config() -> Config {
 
 /// A handler failure, tagged so `route` can pick the HTTP status: transient →
 /// 503 (Paddle retries), permanent → 200 (don't retry; log for the operator).
+#[derive(Debug)]
 struct HErr {
     transient: bool,
     msg: String,
@@ -591,7 +592,9 @@ fn handle_adjustment(cfg: &Config, agent: &ureq::Agent, event: &Value) -> Result
 
     let action = data.get("action").and_then(Value::as_str).unwrap_or("");
     if action != "refund" && action != "chargeback" {
-        return Ok(format!("adjustment action {action} does not revoke a license; ignored"));
+        return Ok(format!(
+            "adjustment action {action} does not revoke a license; ignored"
+        ));
     }
 
     let txn = data
@@ -620,7 +623,9 @@ fn handle_adjustment(cfg: &Config, agent: &ureq::Agent, event: &Value) -> Result
         // Paddle re-delivers the adjustment until the license exists to revoke;
         // Paddle bounds its own retries, so a truly license-less transaction
         // simply ages out of the retry schedule.
-        eprintln!("ALERT: {action} for transaction {txn} with no license row yet; asking Paddle to retry");
+        eprintln!(
+            "ALERT: {action} for transaction {txn} with no license row yet; asking Paddle to retry"
+        );
         return Err(HErr::transient(format!(
             "no license row for transaction {txn} yet; retry so a refund can't precede its mint"
         )));
@@ -1008,6 +1013,181 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    /// A stand-in Supabase: answers `GET /rest/v1/licenses?...` with whatever
+    /// rows the test queued, and records every `PATCH` (the revoke). Lets the
+    /// refund path be exercised end-to-end without network or credentials.
+    struct FakeSupabase {
+        url: String,
+        patches: Arc<AtomicUsize>,
+        _thread: std::thread::JoinHandle<()>,
+    }
+
+    impl FakeSupabase {
+        /// `rows` is the JSON array body returned to each GET, in order; the
+        /// last entry is reused once exhausted.
+        fn start(rows: Vec<&'static str>) -> FakeSupabase {
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", server.server_addr());
+            let patches = Arc::new(AtomicUsize::new(0));
+            let patches_t = Arc::clone(&patches);
+            let rows = Arc::new(Mutex::new(rows));
+            let thread = std::thread::spawn(move || {
+                let mut i = 0usize;
+                // Bounded so a hung test can't leak the thread forever.
+                for _ in 0..16 {
+                    let Ok(req) = server.recv() else { return };
+                    let body = match req.method() {
+                        tiny_http::Method::Patch => {
+                            patches_t.fetch_add(1, Ordering::SeqCst);
+                            "[]".to_string()
+                        }
+                        _ => {
+                            let guard = rows.lock().unwrap();
+                            let body = guard[i.min(guard.len() - 1)].to_string();
+                            i += 1;
+                            body
+                        }
+                    };
+                    let resp = tiny_http::Response::from_string(body).with_header(
+                        tiny_http::Header::from_bytes(
+                            &b"Content-Type"[..],
+                            &b"application/json"[..],
+                        )
+                        .unwrap(),
+                    );
+                    let _ = req.respond(resp);
+                }
+            });
+            FakeSupabase {
+                url,
+                patches,
+                _thread: thread,
+            }
+        }
+
+        fn patch_count(&self) -> usize {
+            self.patches.load(Ordering::SeqCst)
+        }
+    }
+
+    fn test_cfg(supabase_url: String) -> Config {
+        Config {
+            webhook_secret: "whsec".into(),
+            signing_seed: [7u8; 32],
+            paddle_api_key: "pk".into(),
+            paddle_api_base: "http://127.0.0.1:1".into(),
+            resend_api_key: "rk".into(),
+            email_from: "envyou <no-reply@example.com>".into(),
+            price_lifetime: "pri_life".into(),
+            price_annual: "pri_annual".into(),
+            max_sig_age: 300,
+            supabase_url,
+            supabase_service_key: "svc".into(),
+        }
+    }
+
+    fn adjustment(action: &str, adj_type: &str, txn: &str) -> Value {
+        json!({
+            "event_type": "adjustment.created",
+            "data": { "action": action, "type": adj_type, "transaction_id": txn }
+        })
+    }
+
+    #[test]
+    fn refund_before_mint_is_transient_so_paddle_retries() {
+        // The race: the refund lands before `transaction.completed` created the
+        // license row. Acking it would leave an ACTIVE license for a refunded
+        // purchase, so the handler must ask Paddle to redeliver.
+        let sb = FakeSupabase::start(vec!["[]"]);
+        let cfg = test_cfg(sb.url.clone());
+        let agent = ureq::AgentBuilder::new().build();
+
+        let err = handle_adjustment(&cfg, &agent, &adjustment("refund", "full", "txn_1"))
+            .expect_err("a refund with no license row must not be acked");
+        assert!(
+            err.transient,
+            "must be transient (503) so Paddle retries, not permanent (200)"
+        );
+        assert_eq!(sb.patch_count(), 0, "nothing to revoke yet");
+    }
+
+    #[test]
+    fn refund_after_mint_revokes_and_replay_is_idempotent() {
+        // Same transaction, three deliveries: no row yet → retry; row active →
+        // revoke; replay of the already-revoked row → ack without a second write.
+        let sb = FakeSupabase::start(vec![
+            "[]",
+            r#"[{"license_code":"ENVY-AAAA-BBBB-CCCC-DDDD","status":"active"}]"#,
+            r#"[{"license_code":"ENVY-AAAA-BBBB-CCCC-DDDD","status":"revoked"}]"#,
+        ]);
+        let cfg = test_cfg(sb.url.clone());
+        let agent = ureq::AgentBuilder::new().build();
+        let ev = adjustment("refund", "full", "txn_2");
+
+        assert!(
+            handle_adjustment(&cfg, &agent, &ev)
+                .expect_err("no row yet")
+                .transient
+        );
+        assert_eq!(sb.patch_count(), 0);
+
+        let msg = handle_adjustment(&cfg, &agent, &ev).expect("row exists; revoke must succeed");
+        assert!(msg.contains("revoked"), "{msg}");
+        assert_eq!(sb.patch_count(), 1, "revoke must reach Supabase");
+        assert!(
+            !msg.contains("BBBB"),
+            "license code must be redacted in the handler's message: {msg}"
+        );
+
+        let msg = handle_adjustment(&cfg, &agent, &ev).expect("replay must be acked, not retried");
+        assert!(msg.contains("already revoked"), "{msg}");
+        assert_eq!(sb.patch_count(), 1, "replay must not write again");
+    }
+
+    #[test]
+    fn partial_refund_leaves_a_paid_license_active() {
+        // A goodwill/VAT partial refund is not a cancellation.
+        let sb = FakeSupabase::start(vec![
+            r#"[{"license_code":"ENVY-AAAA-BBBB-CCCC-DDDD","status":"active"}]"#,
+        ]);
+        let cfg = test_cfg(sb.url.clone());
+        let agent = ureq::AgentBuilder::new().build();
+
+        let msg = handle_adjustment(&cfg, &agent, &adjustment("refund", "partial", "txn_3"))
+            .expect("partial refund is acked");
+        assert!(msg.contains("left active"), "{msg}");
+        assert_eq!(sb.patch_count(), 0, "a partial refund must not revoke");
+    }
+
+    #[test]
+    fn chargeback_revokes_even_when_typed_partial() {
+        // A chargeback is adversarial: revoke regardless of adjustment type.
+        let sb = FakeSupabase::start(vec![
+            r#"[{"license_code":"ENVY-AAAA-BBBB-CCCC-DDDD","status":"active"}]"#,
+        ]);
+        let cfg = test_cfg(sb.url.clone());
+        let agent = ureq::AgentBuilder::new().build();
+
+        let msg = handle_adjustment(&cfg, &agent, &adjustment("chargeback", "partial", "txn_4"))
+            .expect("chargeback is handled");
+        assert!(msg.contains("revoked"), "{msg}");
+        assert_eq!(sb.patch_count(), 1);
+    }
+
+    #[test]
+    fn non_revoking_adjustment_is_ignored_without_touching_supabase() {
+        let sb = FakeSupabase::start(vec!["[]"]);
+        let cfg = test_cfg(sb.url.clone());
+        let agent = ureq::AgentBuilder::new().build();
+
+        let msg = handle_adjustment(&cfg, &agent, &adjustment("credit", "partial", "txn_5"))
+            .expect("credit adjustments are ignored");
+        assert!(msg.contains("does not revoke"), "{msg}");
+        assert_eq!(sb.patch_count(), 0);
+    }
 
     fn sign(secret: &str, ts: u64, body: &str) -> String {
         let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();

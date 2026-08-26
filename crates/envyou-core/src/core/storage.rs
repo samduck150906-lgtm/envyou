@@ -570,7 +570,113 @@ mod tests {
             .value
             .parse()
             .unwrap();
-        assert_eq!(n, iters * 2, "lock must serialize read-modify-write across handles");
+        assert_eq!(
+            n,
+            iters * 2,
+            "lock must serialize read-modify-write across handles"
+        );
+    }
+
+    #[test]
+    fn concurrent_writes_to_different_keys_both_survive() {
+        use std::sync::Arc;
+        // The realistic GUI-vs-`--mcp` collision: two processes each add their
+        // own variable at the same moment. A lost update here is silent — the
+        // user just never sees the key they saved — so pin it.
+        let dir = tempfile::tempdir().unwrap();
+        let path = Arc::new(dir.path().join(STATE_FILE));
+
+        let seed = Store::new(path.as_ref().clone(), MasterKey::derive(b"k"));
+        let mut st = EnvYouLocalState::default();
+        let p = ProjectItem::new("p", "#000080", "now");
+        let pid = p.id.clone();
+        st.projects.push(p);
+        seed.save(&st).unwrap();
+
+        let writer = |path: Arc<std::path::PathBuf>, pid: String, prefix: &'static str| {
+            std::thread::spawn(move || {
+                let store = Store::new(path.as_ref().clone(), MasterKey::derive(b"k"));
+                for i in 0..25 {
+                    let _lock = store.lock().unwrap();
+                    let mut s = store.load().unwrap();
+                    s.project_mut(&pid).unwrap().variables.push(EnvVariable {
+                        key: format!("{prefix}_{i}"),
+                        value: format!("v{i}"),
+                        comment: None,
+                        is_masked: false,
+                    });
+                    store.save(&s).unwrap();
+                }
+            })
+        };
+        let t1 = writer(Arc::clone(&path), pid.clone(), "GUI");
+        let t2 = writer(Arc::clone(&path), pid.clone(), "MCP");
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        let vars = seed
+            .load()
+            .unwrap()
+            .project(&pid)
+            .unwrap()
+            .variables
+            .clone();
+        for i in 0..25 {
+            assert!(
+                vars.iter().any(|v| v.key == format!("GUI_{i}")),
+                "lost GUI write GUI_{i}"
+            );
+            assert!(
+                vars.iter().any(|v| v.key == format!("MCP_{i}")),
+                "lost MCP write MCP_{i}"
+            );
+        }
+        assert_eq!(vars.len(), 50, "exactly both writers' keys, no duplicates");
+    }
+
+    #[test]
+    fn save_leaves_no_temp_file_behind() {
+        // `save` writes a temp sibling then renames. A temp file left in the
+        // data dir would accumulate plaintext-sized encrypted copies of the
+        // vault, so the rename must actually consume it.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(STATE_FILE);
+        let store = Store::new(path.clone(), MasterKey::derive(b"k"));
+        store.save(&EnvYouLocalState::default()).unwrap();
+        store.save(&EnvYouLocalState::default()).unwrap();
+
+        let strays: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains(".tmp."))
+            .collect();
+        assert!(strays.is_empty(), "temp files left behind: {strays:?}");
+        assert!(store.load().is_ok(), "vault must still decrypt");
+    }
+
+    #[test]
+    fn truncated_vault_is_an_error_not_an_empty_state() {
+        // A crash mid-write (or any corruption) must surface as an error. If it
+        // silently loaded as the default empty state, the next save would
+        // overwrite the user's real data with nothing.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(STATE_FILE);
+        let store = Store::new(path.clone(), MasterKey::derive(b"k"));
+
+        let mut st = EnvYouLocalState::default();
+        st.projects.push(ProjectItem::new("p", "#000080", "now"));
+        store.save(&st).unwrap();
+
+        let full = fs::read_to_string(&path).unwrap();
+        for corrupt in ["", "{", &full[..full.len() / 2]] {
+            fs::write(&path, corrupt).unwrap();
+            assert!(
+                store.load().is_err(),
+                "corrupt vault must not load as empty state (input len {})",
+                corrupt.len()
+            );
+        }
     }
 
     #[test]
@@ -611,7 +717,10 @@ mod tests {
             MasterKey::derive(b"device-key"),
             vec![MasterKey::derive(b"legacy")],
         );
-        assert!(healed.load().is_err(), "device store can't read a password vault");
+        assert!(
+            healed.load().is_err(),
+            "device store can't read a password vault"
+        );
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             before,

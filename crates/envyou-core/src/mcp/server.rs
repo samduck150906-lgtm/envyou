@@ -784,6 +784,14 @@ fn error_response(id: Value, code: i64, message: &str) -> String {
 fn tool_schemas(policy: &McpPolicy) -> Value {
     let mut tools: Vec<Value> = Vec::new();
 
+    // Master switch: with MCP access off, advertise nothing. `tools/call`
+    // already refuses every tool in that state, but a populated `tools/list`
+    // tells the AI that envyou can read secrets here and invites a call the
+    // user will only see refused — the disabled server must look empty.
+    if !policy.enabled {
+        return Value::Array(tools);
+    }
+
     if policy.list_projects {
         tools.push(json!({
             "name": "list_projects",
@@ -1027,6 +1035,8 @@ mod tests {
 
     #[test]
     fn disabled_master_switch_refuses_every_tool() {
+        // Master switch off, every *capability* flag on: the switch alone must
+        // close the door, whatever the per-tool policy says.
         let disabled = McpPolicy {
             enabled: false,
             ..open_policy()
@@ -1035,12 +1045,75 @@ mod tests {
             ApprovalOutcome::approved_all(["DATABASE_URL".into()]),
             disabled,
         );
+
+        for call_json in [
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_projects"}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_variable_names","arguments":{"projectId":"p1"}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_env_variables","arguments":{"projectId":"p1","names":["DATABASE_URL"]}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"write_env_variable","arguments":{"projectId":"p1","key":"DATABASE_URL","value":"clobbered"}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"delete_env_variable","arguments":{"projectId":"p1","key":"DATABASE_URL"}}}"#,
+        ] {
+            let r = call(&s, call_json);
+            assert_eq!(r["result"]["isError"], true, "not refused: {call_json}");
+            assert!(result_text(&r).contains("disabled"), "{call_json}");
+            // Nothing about the vault may surface — not a project name, not a
+            // variable name, and certainly not a value.
+            let text = result_text(&r);
+            assert!(!text.contains("postgres"), "value leaked: {call_json}");
+            assert!(!text.contains("api"), "project name leaked: {call_json}");
+        }
+
+        // Fail-closed all the way down: no approval prompt was shown, and no
+        // write or delete reached the store.
+        assert!(
+            s.gate.seen.borrow().is_empty(),
+            "a disabled server must never prompt the user"
+        );
+        assert!(s.store.writes.borrow().is_empty(), "write persisted");
+        assert!(s.store.deletes.borrow().is_empty(), "delete persisted");
+    }
+
+    #[test]
+    fn default_settings_yield_a_closed_policy() {
+        // `run_stdio` falls back to `McpAccess::default()` whenever it cannot
+        // read the vault (password-protected vault, headless `--mcp` process).
+        // That fallback must be *closed*, not merely "reads only" — otherwise a
+        // vault it cannot open still exposes tools.
+        let policy = McpPolicy::from(&McpAccess::default());
+        assert!(
+            !policy.enabled,
+            "MCP must default to off; a fresh install or unreadable vault exposes nothing"
+        );
+        assert!(!policy.write_values, "writes must be opt-in");
+        assert!(!policy.delete_values, "deletes must be opt-in");
+
+        // And that closed policy really does refuse a live call.
+        let s = server_with(
+            ApprovalOutcome::approved_all(["DATABASE_URL".into()]),
+            policy,
+        );
         let r = call(
             &s,
-            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_projects"}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_env_variables","arguments":{"projectId":"p1","names":["DATABASE_URL"]}}}"#,
         );
         assert_eq!(r["result"]["isError"], true);
-        assert!(result_text(&r).contains("disabled"));
+        assert!(!result_text(&r).contains("postgres"), "value leaked");
+        assert!(s.gate.seen.borrow().is_empty(), "must not prompt");
+    }
+
+    #[test]
+    fn disabled_master_switch_advertises_no_tools() {
+        let disabled = McpPolicy {
+            enabled: false,
+            ..open_policy()
+        };
+        let s = server_with(ApprovalOutcome::Denied, disabled);
+        let r = call(&s, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#);
+        assert_eq!(
+            r["result"]["tools"].as_array().unwrap().len(),
+            0,
+            "a disabled server must not advertise tools it will refuse"
+        );
     }
 
     #[test]
@@ -1360,16 +1433,28 @@ mod tests {
             never_share: vec!["DATABASE_URL".into()],
             ..open_policy()
         };
-        let s = server_with(ApprovalOutcome::approved_all(["DATABASE_URL".into()]), policy);
+        let s = server_with(
+            ApprovalOutcome::approved_all(["DATABASE_URL".into()]),
+            policy,
+        );
         let r = call(
             &s,
             r#"{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"write_env_variable","arguments":{"projectId":"p1","key":"DATABASE_URL","value":"clobbered"}}}"#,
         );
         assert_eq!(r["result"]["isError"], true);
         assert!(result_text(&r).to_lowercase().contains("never-share"));
-        assert!(!result_text(&r).contains("clobbered"), "value must not leak");
-        assert!(s.store.writes.borrow().is_empty(), "never-share write persisted");
-        assert!(s.gate.seen.borrow().is_empty(), "never-share write must not prompt");
+        assert!(
+            !result_text(&r).contains("clobbered"),
+            "value must not leak"
+        );
+        assert!(
+            s.store.writes.borrow().is_empty(),
+            "never-share write persisted"
+        );
+        assert!(
+            s.gate.seen.borrow().is_empty(),
+            "never-share write must not prompt"
+        );
     }
 
     #[test]
@@ -1378,15 +1463,24 @@ mod tests {
             never_share: vec!["DATABASE_URL".into()],
             ..open_policy()
         };
-        let s = server_with(ApprovalOutcome::approved_all(["DATABASE_URL".into()]), policy);
+        let s = server_with(
+            ApprovalOutcome::approved_all(["DATABASE_URL".into()]),
+            policy,
+        );
         let r = call(
             &s,
             r#"{"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"delete_env_variable","arguments":{"projectId":"p1","key":"DATABASE_URL"}}}"#,
         );
         assert_eq!(r["result"]["isError"], true);
         assert!(result_text(&r).to_lowercase().contains("never-share"));
-        assert!(s.store.deletes.borrow().is_empty(), "never-share delete persisted");
-        assert!(s.gate.seen.borrow().is_empty(), "never-share delete must not prompt");
+        assert!(
+            s.store.deletes.borrow().is_empty(),
+            "never-share delete persisted"
+        );
+        assert!(
+            s.gate.seen.borrow().is_empty(),
+            "never-share delete must not prompt"
+        );
     }
 
     #[test]
@@ -1398,10 +1492,21 @@ mod tests {
                 key = serde_json::to_string(bad_key).unwrap(),
             );
             let r = call(&s, &line);
-            assert_eq!(r["result"]["isError"], true, "key {bad_key:?} should be rejected");
-            assert!(result_text(&r).to_lowercase().contains("invalid variable name"));
-            assert!(s.store.writes.borrow().is_empty(), "invalid key persisted: {bad_key:?}");
-            assert!(s.gate.seen.borrow().is_empty(), "invalid key prompted: {bad_key:?}");
+            assert_eq!(
+                r["result"]["isError"], true,
+                "key {bad_key:?} should be rejected"
+            );
+            assert!(result_text(&r)
+                .to_lowercase()
+                .contains("invalid variable name"));
+            assert!(
+                s.store.writes.borrow().is_empty(),
+                "invalid key persisted: {bad_key:?}"
+            );
+            assert!(
+                s.gate.seen.borrow().is_empty(),
+                "invalid key prompted: {bad_key:?}"
+            );
         }
     }
 
@@ -1668,7 +1773,11 @@ mod tests {
         let mut out = Vec::new();
         serve_stdio(&s, std::io::Cursor::new(input), &mut out).unwrap();
         let out = String::from_utf8(out).unwrap();
-        assert_eq!(out.lines().count(), 1, "valid line after bad bytes must be answered");
+        assert_eq!(
+            out.lines().count(),
+            1,
+            "valid line after bad bytes must be answered"
+        );
         assert!(out.contains("\"id\":9"));
         assert!(out.contains("tools"));
     }

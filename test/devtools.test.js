@@ -184,5 +184,76 @@ const eq = (name, a, b) => ok(name, a === b, `${JSON.stringify(a)} !== ${JSON.st
   eq("diff changed bVal", d.changed[0].bValue, "9");
 }
 
+// ---- export: shell round-trip through a real shell -----------------------
+// The string assertions above check the *shape* of the escaping; this checks
+// the property that actually matters: a `.sh` export, when sourced by a real
+// POSIX shell, must restore every value verbatim and execute nothing.
+//
+// Safety note: the fixture list deliberately contains no destructive payload.
+// If the escaping ever regresses, this test EXECUTES whatever is in the value,
+// so the shell-side fixtures use inert canaries (`touch $CANARY`, `echo`) and
+// a scoped `rm -rf "$CANARY_DIR/victim"` rather than `rm -rf /`. The literal
+// `foo; rm -rf /` string is still asserted at the string level below, where it
+// is never executed.
+{
+  const { execFileSync } = require("child_process");
+  const fs = require("fs");
+  const os = require("os");
+  const path = require("path");
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "envyou-shell-"));
+  const canary = path.join(dir, "pwned");
+  const victim = path.join(dir, "victim");
+  fs.mkdirSync(victim);
+
+  const fixtures = {
+    SUB: `$(touch ${canary})`,
+    BACKTICK: "`touch " + canary + "`",
+    SPACES: "hello world",
+    QUOTE: "a'b",
+    VARREF: "$HOME",
+    SEMI: `foo; rm -rf ${victim}`,
+    ANDAND: "foo && echo hacked",
+    PIPE: "foo | cat",
+    NEWLINE: "line1\nline2",
+    DOLLAR_BRACE: "${IFS}",
+    DQUOTE: 'a"b',
+    BACKSLASH: "a\\b",
+  };
+
+  const vars = Object.entries(fixtures).map(([key, value]) => ({ key, value }));
+  const script = D.formatExport(vars, "shell", {});
+
+  // Source the export, then print each value as KEY<TAB>VALUE with a marker so
+  // multi-line values stay attributable.
+  const probe =
+    script +
+    Object.keys(fixtures)
+      .map((k) => `printf '<<%s>>%s<<END>>\\n' ${k} "$${k}"`)
+      .join("\n") +
+    "\n";
+  const out = execFileSync("/bin/sh", ["-c", probe], { encoding: "utf8" });
+
+  for (const [key, expected] of Object.entries(fixtures)) {
+    const m = out.match(new RegExp(`<<${key}>>([\\s\\S]*?)<<END>>`));
+    ok(`shell round-trip ${key} present`, !!m);
+    if (m) eq(`shell round-trip ${key}`, m[1], expected);
+  }
+
+  ok("shell export executed no command substitution", !fs.existsSync(canary));
+  ok("shell export executed no destructive command", fs.existsSync(victim));
+  ok("shell export did not expand $HOME", !out.includes(os.homedir()));
+  ok("shell export did not run `echo hacked`", !/^hacked$/m.test(out));
+
+  fs.rmSync(dir, { recursive: true, force: true });
+
+  // String-level: the destructive fixture is asserted, never executed.
+  eq(
+    "shell export quotes a destructive payload inertly",
+    D.formatExport([{ key: "X", value: "foo; rm -rf /" }], "shell", {}),
+    "export X='foo; rm -rf /'\n"
+  );
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);
